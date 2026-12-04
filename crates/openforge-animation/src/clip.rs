@@ -112,6 +112,23 @@ impl TransformTrack {
         moved
     }
 
+    /// Change the interpolation mode of every component key sitting at
+    /// `time`, returning how many took it — the easing counterpart of
+    /// [`TransformTrack::retime_keys`], so a picked key column eases as one.
+    pub fn set_interp_at(&mut self, time: f64, interp: Interp) -> usize {
+        let mut changed = 0;
+        if self.position.set_interp_at(time, interp) {
+            changed += 1;
+        }
+        if self.rotation.set_interp_at(time, interp) {
+            changed += 1;
+        }
+        if self.scale.set_interp_at(time, interp) {
+            changed += 1;
+        }
+        changed
+    }
+
     /// Remove the position, rotation and scale key sitting at `time`,
     /// returning how many went.
     pub fn remove_keys_at(&mut self, time: f64) -> usize {

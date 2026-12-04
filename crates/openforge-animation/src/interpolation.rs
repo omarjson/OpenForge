@@ -37,6 +37,20 @@ impl Interp {
             Interp::Ease => ease_in_out_cubic(t),
         }
     }
+
+    /// Every mode, in the order a picker lists them: constant, then the three
+    /// blends from simplest to softest.
+    pub const ALL: [Interp; 4] = [Interp::Step, Interp::Linear, Interp::Smooth, Interp::Ease];
+
+    /// The mode's name, as the timeline's easing picker labels it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Interp::Step => "Step",
+            Interp::Linear => "Linear",
+            Interp::Smooth => "Smooth",
+            Interp::Ease => "Ease",
+        }
+    }
 }
 
 /// Classic smoothstep, `3t² − 2t³`, for `t` in `[0, 1]`.

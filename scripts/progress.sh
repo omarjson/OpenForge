@@ -45,7 +45,7 @@ Modeling ops (extrude, inset, bevel, mirror, weld, deformers)|80|Engine
 Boolean CSG|82|Engine
 Generators & algorithms (primitives, Catmull-Clark, noise, L-systems)|80|Engine
 Materials & textures|78|Engine
-Animation (tracks, clips, playback, key editing)|78|Engine
+Animation (tracks, clips, playback, key editing)|80|Engine
 Rigging & skinning|79|Engine
 UV math (project, unwrap, pack, edits)|94|Engine
 GPU viewport (depth, shading, grid, gizmo, multi-view)|95|UI

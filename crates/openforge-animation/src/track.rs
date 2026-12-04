@@ -105,6 +105,23 @@ impl<T> Track<T> {
         Some(at)
     }
 
+    /// Change the interpolation mode of the key sitting at exactly `time`,
+    /// returning whether a key held that time.
+    ///
+    /// The mode describes the segment that *starts* at this key (see
+    /// [`Interp`]), so the keys on either side keep theirs. The match is exact,
+    /// like [`Track::add_key`]'s: a time that merely falls inside a segment
+    /// changes nothing.
+    pub fn set_interp_at(&mut self, time: f64, interp: Interp) -> bool {
+        match self.index_at(time) {
+            Some(index) => {
+                self.keys[index].interp = interp;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Remove every key from the track.
     pub fn clear(&mut self) {
         self.keys.clear();
@@ -219,6 +236,25 @@ mod tests {
         track.add_key(f64::NAN, 5.0, Interp::Linear);
         assert_eq!(track.keys()[0].time, 0.0);
         assert_eq!(track.keys()[0].value, 5.0);
+    }
+
+    #[test]
+    fn set_interp_at_eases_only_the_key_sitting_there() {
+        let mut track = scalar_track(Interp::Linear);
+        track.add_key(2.0, 20.0, Interp::Linear);
+
+        assert!(track.set_interp_at(1.0, Interp::Step));
+        assert_eq!(track.key(1).map(|k| k.interp), Some(Interp::Step));
+        assert_eq!(track.key(0).map(|k| k.interp), Some(Interp::Linear));
+        assert_eq!(track.key(2).map(|k| k.interp), Some(Interp::Linear));
+
+        // A time inside a segment is not a key, and changes nothing.
+        assert!(!track.set_interp_at(0.5, Interp::Smooth));
+        assert_eq!(track.key(0).map(|k| k.interp), Some(Interp::Linear));
+
+        // The new mode drives the segment that starts at the key: halfway
+        // towards 2 s the value is still held at the 1 s key's value.
+        assert_eq!(track.sample(1.5), Some(10.0));
     }
 
     #[test]

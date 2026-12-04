@@ -6793,7 +6793,98 @@ impl OpenForgeApp {
                 self.scrub_to(time as f64);
             }
             self.handle_key_row(ui, duration);
+            if self.key_selected.is_some() {
+                self.handle_key_easing(ui);
+            }
         });
+    }
+
+    /// The easing picker under the key row: the four modes, with the picked
+    /// key column's own highlighted. A click is one undo step.
+    fn handle_key_easing(&mut self, ui: &mut egui::Ui) {
+        let current = self.selected_key_interp();
+        ui.horizontal(|ui| {
+            ui.label("Easing:");
+            for mode in Interp::ALL {
+                let hover = match mode {
+                    Interp::Step => "Hold this key's value until the next key",
+                    Interp::Linear => "Constant speed into the next key",
+                    Interp::Smooth => "Ease out of this key and into the next",
+                    Interp::Ease => "Gentle at both ends, fastest in the middle",
+                };
+                if ui
+                    .selectable_label(current == Some(mode), mode.label())
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    self.set_key_easing(mode);
+                }
+            }
+        });
+    }
+
+    /// The mode of the key column picked in the timeline, taken from the first
+    /// component that holds a key there. `None` when nothing is picked.
+    fn selected_key_interp(&self) -> Option<Interp> {
+        let (clip_name, id) = self.key_edit_target().ok()?;
+        let time = self.key_selected?;
+        let clip = self.anim.library().clip(&clip_name)?;
+        let track = clip.tracks().iter().find(|t| t.target == Some(id))?;
+        track
+            .position
+            .keys()
+            .iter()
+            .find(|k| k.time == time)
+            .map(|k| k.interp)
+            .or_else(|| {
+                track
+                    .rotation
+                    .keys()
+                    .iter()
+                    .find(|k| k.time == time)
+                    .map(|k| k.interp)
+            })
+            .or_else(|| {
+                track
+                    .scale
+                    .keys()
+                    .iter()
+                    .find(|k| k.time == time)
+                    .map(|k| k.interp)
+            })
+    }
+
+    /// Set the easing of the key column picked in the timeline. One undo step;
+    /// a time with no key is refused by name.
+    fn set_key_easing(&mut self, interp: Interp) {
+        let (clip_name, id) = match self.key_edit_target() {
+            Ok(target) => target,
+            Err(message) => {
+                self.status = message;
+                return;
+            }
+        };
+        let Some(time) = self.key_selected else {
+            self.status = "Pick a key in the row first.".into();
+            return;
+        };
+        let mut changed = 0usize;
+        self.with_edit("Key Easing", |app| {
+            let Some(clip) = app.anim.library_mut().clip_mut(&clip_name) else {
+                return;
+            };
+            let index = clip.tracks().iter().position(|t| t.target == Some(id));
+            if let Some(index) = index {
+                if let Some(track) = clip.track_mut(index) {
+                    changed = track.set_interp_at(time, interp);
+                }
+            }
+        });
+        if changed == 0 {
+            self.status = format!("No key at {time:.2} s.");
+            return;
+        }
+        self.status = format!("Key at {time:.2} s: {}.", interp.label());
     }
 
     /// The timeline's key row: one diamond per key time of the selected
@@ -11740,6 +11831,60 @@ mod tests {
         assert_eq!(track(&app).rotation.len(), 5, "the rotation key went too");
         app.undo_edit();
         assert!(track(&app).key_times().contains(&0.25));
+    }
+
+    #[test]
+    fn a_key_column_takes_the_easing_it_is_given() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Cube", primitive_box(1.0));
+        app.selection.select_node(id);
+        app.add_spin_clip();
+        app.key_transform();
+
+        let track = |app: &OpenForgeApp| -> TransformTrack {
+            app.anim
+                .current_clip()
+                .expect("a clip")
+                .tracks()
+                .iter()
+                .find(|t| t.target == Some(id))
+                .expect("the node's track")
+                .clone()
+        };
+
+        // Nothing picked, and a picked time with no key, are both refusals.
+        app.key_selected = None;
+        app.set_key_easing(Interp::Ease);
+        assert_eq!(app.status, "Pick a key in the row first.");
+        app.key_selected = Some(0.25);
+        app.set_key_easing(Interp::Ease);
+        assert_eq!(app.status, "No key at 0.25 s.");
+
+        // The column at 0 s is position, rotation and scale together, so all
+        // three take the mode in one step.
+        app.key_selected = Some(0.0);
+        assert_eq!(app.selected_key_interp(), Some(Interp::Linear));
+        let linear = track(&app).rotation.sample(0.25).unwrap();
+        app.set_key_easing(Interp::Step);
+        assert_eq!(app.status, "Key at 0.00 s: Step.");
+        assert_eq!(app.selected_key_interp(), Some(Interp::Step));
+        let stepped = track(&app);
+        assert_eq!(stepped.position.key(0).unwrap().interp, Interp::Step);
+        assert_eq!(stepped.rotation.key(0).unwrap().interp, Interp::Step);
+        assert_eq!(stepped.scale.key(0).unwrap().interp, Interp::Step);
+        // The segment that starts there now holds instead of turning on.
+        assert_ne!(stepped.rotation.sample(0.25).unwrap(), linear);
+        // The keys after it keep their own modes.
+        assert_eq!(stepped.rotation.key(1).unwrap().interp, Interp::Linear);
+
+        // One undo step puts the linear turn back. (Undo restores a whole
+        // scene snapshot, so the selection has to be made again.)
+        app.undo_edit();
+        app.selection.select_node(id);
+        app.key_selected = Some(0.0);
+        assert_eq!(app.selected_key_interp(), Some(Interp::Linear));
+        assert_eq!(track(&app).rotation.sample(0.25).unwrap(), linear);
     }
 
     #[test]
