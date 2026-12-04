@@ -2723,17 +2723,15 @@ impl OpenForgeApp {
         viewport::nearest_candidate(&candidates, local, snap::SNAP_RADIUS_PIXELS)
     }
 
-    /// The status bar's readout for a live snapped drag — `Move X · snap grid
-    /// 0.25 · Δ X 1.250` — or `None` when this frame is not snapping.
-    fn snap_readout(
+    /// The status bar's readout for a live gizmo drag — `Move X · Δ X 1.250`
+    /// — with what it snapped to folded in while snapping is on (`Move X ·
+    /// snap grid 0.25 · Δ X 1.250`), and `None` when no drag is in progress.
+    fn drag_readout(
         &self,
         snap: snap::Snap,
         ray: openforge_core::math::Ray,
         target: Option<viewport::SnapCandidate>,
     ) -> Option<String> {
-        if !snap.is_on() {
-            return None;
-        }
         let drag = self.gizmo.drag.as_ref()?;
         let measure = drag.anchor.measure(ray)?;
         let measure = snap::snap_measure(
@@ -2749,15 +2747,15 @@ impl OpenForgeApp {
             TransformMode::Rotate => "Rotate",
         };
         let what = match snap.mode {
-            SnapMode::Grid => format!("snap grid {}", snap.grid),
-            SnapMode::Vertex => "snap vertex".to_string(),
-            SnapMode::Edge => "snap edge".to_string(),
-            SnapMode::Midpoint => "snap midpoint".to_string(),
-            SnapMode::Face => "snap face".to_string(),
-            SnapMode::Off => return None,
+            SnapMode::Off => String::new(),
+            SnapMode::Grid => format!(" · snap grid {}", snap.grid),
+            SnapMode::Vertex => " · snap vertex".to_string(),
+            SnapMode::Edge => " · snap edge".to_string(),
+            SnapMode::Midpoint => " · snap midpoint".to_string(),
+            SnapMode::Face => " · snap face".to_string(),
         };
         Some(format!(
-            "{tool} {} · {what} · {}",
+            "{tool} {}{what} · {}",
             drag.handle.label(),
             snap::format_measure(measure)
         ))
@@ -3044,8 +3042,8 @@ impl OpenForgeApp {
         // the handle, so hit-testing then would always miss.
         let mut consumed = false;
         let mut gizmo_undo: Option<(String, Scene)> = None;
-        // What a live snapped drag reports in the status bar, if anything.
-        let mut snap_readout: Option<String> = None;
+        // What a live drag reports in the status bar, if anything.
+        let mut drag_readout: Option<String> = None;
         // Snapping is resolved per frame, so a held modifier takes effect the
         // moment it goes down or comes up, mid-drag. Both the gizmo and the
         // free-form tool drag below read the same resolved settings.
@@ -3068,7 +3066,7 @@ impl OpenForgeApp {
                 if self.gizmo.apply(&mut self.scene, ray, snap, target.map(|c| c.world)) {
                     self.dirty = true;
                 }
-                snap_readout = self.snap_readout(snap, ray, target);
+                drag_readout = self.drag_readout(snap, ray, target);
             }
             if released {
                 self.snap_marker = None;
@@ -3272,8 +3270,8 @@ impl OpenForgeApp {
             }
         }
 
-        // A live snapped drag reports its own value instead of the tool hint.
-        self.status = match snap_readout {
+        // A live drag reports its own measure instead of the tool hint.
+        self.status = match drag_readout {
             Some(readout) => readout,
             None => match self.tool {
                 ActiveTool::Select => match self.selection.level {
@@ -8748,6 +8746,25 @@ mod tests {
         assert!(app.undo.can_undo());
         app.undo_edit();
         assert_eq!(app.scene.get(id).unwrap().transform.translation.x, 0.0);
+    }
+
+    #[test]
+    fn a_free_drag_reports_its_own_measure() {
+        let ctx = egui::Context::default();
+        let (mut app, _id) = app_ready_to_move();
+        step(&ctx, &mut app, frame(0.0, egui::pos2(500.0, 350.0), None));
+        let tip = arm_tip(&app, gizmo::Axis::X);
+        step(&ctx, &mut app, frame(1.0, tip, Some(true)));
+        let at = tip + egui::vec2(120.0, 0.0);
+        step(&ctx, &mut app, frame(2.0, at, None));
+        assert!(
+            app.status.contains("Move X")
+                && app.status.contains("Δ X")
+                && !app.status.contains("snap"),
+            "an unsnapped drag still reports its measure: {}",
+            app.status
+        );
+        step(&ctx, &mut app, frame(3.0, at, Some(false)));
     }
 
     #[test]
