@@ -41,6 +41,12 @@ pub struct Mesh {
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
     pub faces: Vec<Face>,
+    /// Edges the user marked as UV seams: position-index pairs, sorted with the
+    /// lower index first and de-duplicated. A seam is a *cut* for unwrapping
+    /// (see `openforge-uv`), not a property of the geometry; files written
+    /// before the field existed load with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seams: Vec<[u32; 2]>,
 }
 
 impl Mesh {
@@ -69,6 +75,47 @@ impl Mesh {
     pub fn add_vertex(&mut self, p: Vec3) -> u32 {
         self.positions.push(p);
         (self.positions.len() - 1) as u32
+    }
+
+    /// Mark the position edge `(a, b)` as a UV seam.
+    ///
+    /// The pair is stored sorted (lower index first) and de-duplicated, so the
+    /// order the user marks edges in never reaches a file. Returns `false`
+    /// when `a == b`, either index is out of range, or the edge is already
+    /// marked. Whether a face actually uses the pair is deliberately not
+    /// checked: a seam left behind by an edit is harmless, because unwrapping
+    /// only cuts edges that still exist.
+    pub fn mark_seam(&mut self, a: u32, b: u32) -> bool {
+        if a == b
+            || a as usize >= self.positions.len()
+            || b as usize >= self.positions.len()
+        {
+            return false;
+        }
+        let pair = if a < b { [a, b] } else { [b, a] };
+        match self.seams.binary_search(&pair) {
+            Ok(_) => false,
+            Err(at) => {
+                self.seams.insert(at, pair);
+                true
+            }
+        }
+    }
+
+    /// Remove every marked seam, returning how many there were.
+    pub fn clear_seams(&mut self) -> usize {
+        let count = self.seams.len();
+        self.seams.clear();
+        count
+    }
+
+    /// Whether `(a, b)` is a marked seam, in either order.
+    pub fn is_seam(&self, a: u32, b: u32) -> bool {
+        if a == b {
+            return false;
+        }
+        let pair = if a < b { [a, b] } else { [b, a] };
+        self.seams.binary_search(&pair).is_ok()
     }
 
     /// Add a default normal/uv slot if arrays are empty, keeping indices valid.
@@ -467,6 +514,30 @@ mod tests {
         }
         pent.add_face(&[0, 1, 2, 3, 4]);
         assert_eq!(pent.edges().len(), 5);
+    }
+
+    #[test]
+    fn seams_are_sorted_deduplicated_and_validated() {
+        let mut m = quad_mesh();
+        assert_eq!(m.seams.len(), 0, "a fresh mesh has no seams");
+        assert!(!m.is_seam(0, 1));
+        // Either order names the same edge; it is stored lower index first.
+        assert!(m.mark_seam(3, 0));
+        assert_eq!(m.seams, vec![[0, 3]]);
+        assert!(m.is_seam(0, 3) && m.is_seam(3, 0));
+        assert!(!m.mark_seam(0, 3), "marking twice changes nothing");
+        assert!(m.mark_seam(1, 2));
+        assert_eq!(m.seams, vec![[0, 3], [1, 2]], "seams stay sorted");
+        // A self-pair and an out-of-range index are not seams.
+        assert!(!m.mark_seam(2, 2));
+        assert!(!m.mark_seam(0, 99));
+        assert!(!m.mark_seam(99, 0));
+        assert_eq!(m.seams.len(), 2);
+        // Clearing reports what it removed and is safe to repeat.
+        assert_eq!(m.clear_seams(), 2);
+        assert!(m.seams.is_empty());
+        assert_eq!(m.clear_seams(), 0);
+        assert!(!m.is_seam(0, 3));
     }
 
     #[test]

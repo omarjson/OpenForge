@@ -127,9 +127,11 @@ pub trait UvOps {
     ///
     /// Charts are the face groups a seam cut leaves: faces are welded across a
     /// shared mesh edge unless that edge is a seam (a boundary edge, a crease
-    /// sharper than `angle_deg`, or a non-manifold edge), so a low threshold
-    /// splits at every crease and a threshold above the sharpest crease leaves
-    /// a closed mesh as a single chart. Each chart is unwrapped by minimising
+    /// sharper than `angle_deg`, a non-manifold edge, or an edge the user
+    /// marked with [`Mesh::mark_seam`](openforge_core::mesh::Mesh::mark_seam)),
+    /// so a low threshold splits at every crease, a threshold above the
+    /// sharpest crease leaves a closed mesh as a single chart, and a marked
+    /// seam opens a ring the threshold alone would leave closed. Each chart is unwrapped by minimising
     /// its triangles' conformal (angle) energy, with two chart vertices pinned,
     /// then fitted into the unit square preserving its aspect ratio. Every
     /// chart is independent, so charts overlap until they are packed (see

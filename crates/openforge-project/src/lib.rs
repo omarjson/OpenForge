@@ -252,6 +252,7 @@ mod tests {
                 Vec2::new(1.0, 1.0),
                 Vec2::new(0.0, 1.0),
             ],
+            seams: Vec::new(),
             faces: vec![
                 Face {
                     corners: (0..3)
@@ -447,6 +448,71 @@ mod tests {
 
         assert_eq!(loaded.summary(), original.summary());
         assert_eq!(loaded.summary().keys, 5);
+    }
+
+    /// Remove every `key` field from a JSON value, so a document can be made
+    /// to look like one written before that field existed.
+    fn strip_field(value: &mut serde_json::Value, key: &str) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove(key);
+                for child in map.values_mut() {
+                    strip_field(child, key);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    strip_field(child, key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn marked_seams_travel_with_the_mesh() {
+        let mut project = rich_project();
+        let id = project
+            .scene
+            .iter()
+            .find(|n| n.name == "Plates")
+            .expect("the mesh node")
+            .id;
+        assert!(project
+            .scene
+            .get_mut(id)
+            .unwrap()
+            .mesh_mut()
+            .unwrap()
+            .mark_seam(0, 1));
+
+        let text = project.to_json().unwrap();
+        assert!(text.contains("\"seams\""), "{text}");
+        let loaded = Project::from_json(&text).unwrap();
+        let seams = loaded
+            .scene
+            .iter()
+            .find(|n| n.name == "Plates")
+            .and_then(|n| n.mesh())
+            .map(|m| m.seams.clone())
+            .expect("the mesh node came back");
+        assert_eq!(seams, vec![[0, 1]]);
+        assert!(loaded.scene.content_eq(&project.scene), "the seam survived");
+
+        // A file written before seams existed simply has no field: it loads
+        // with no seams rather than being refused.
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        strip_field(&mut value, "seams");
+        let older = value.to_string();
+        assert!(!older.contains("\"seams\""));
+        let loaded = Project::from_json(&older).unwrap();
+        let seams = loaded
+            .scene
+            .iter()
+            .find(|n| n.name == "Plates")
+            .and_then(|n| n.mesh())
+            .map(|m| m.seams.len());
+        assert_eq!(seams, Some(0));
     }
 
     #[test]

@@ -1,12 +1,16 @@
 //! Chart-based least-squares conformal mapping (LSCM).
 //!
-//! Cutting a mesh at its seams gives *charts*. A chart that has no seam at all
-//! (a closed solid, for instance) is flattened as one piece. Each chart is
-//! then flattened by minimising the conformal (angle) energy: every triangle
-//! asks that its UV triangle be a rotated, uniformly scaled copy of itself, and
-//! the least-squares fit over all of them is solved for the UV positions. Two
-//! chart vertices are pinned so the system has a unique answer, and every chart
-//! is finally fitted into its own cell of a square atlas (charts never overlap).
+//! Cutting a mesh at its seams gives *charts*. A chart that has no cut at all
+//! (a closed solid, for instance) is flattened as one piece. Each chart is then
+//! flattened by minimising the conformal (angle) energy: every triangle asks
+//! that its UV triangle be a rotated, uniformly scaled copy of itself, and the
+//! least-squares fit over all of them is solved for the UV positions.
+//!
+//! A seam is only real if the two sides of it may land in different places, so
+//! the chart's *corners* are welded into UV vertices through the edges that are
+//! not cuts: the corners meeting at a seam vertex get one UV vertex per side.
+//! Two chart vertices are then pinned so the system has a unique answer, and
+//! every chart is fitted into its own cell of a square atlas.
 //!
 //! The [`UvOps`](crate::UvOps) method that calls into this module lives in the
 //! crate root's single impl block.
@@ -16,8 +20,8 @@ use std::collections::{HashMap, HashSet};
 use glam::{Vec2, Vec3};
 use openforge_core::mesh::Mesh;
 
-use crate::unwrap::{uv_seams_from_angle, UnionFind};
 use crate::projection_basis;
+use crate::unwrap::{uv_seams_from_angle, UnionFind};
 
 /// Dihedral angle assumed when the caller passes a non-finite seam angle:
 /// every crease is cut, which is the safe default for an unusable value.
@@ -37,28 +41,41 @@ const SOLVE_MAX_ITERATIONS: usize = 8000;
 /// vertices, so the O(n²) farthest-pair search stays bounded.
 const PIN_SAMPLE_LIMIT: usize = 400;
 
-/// A linearised triangle: the two conformal residuals of one triangle, as
+/// One linearised triangle: the two conformal residuals of one triangle, as
 /// `(coefficient, unknown index)` pairs over the chart's `2 * vertices`
 /// unknowns (u and v interleaved), already weighted by `sqrt(area)`.
 type Row = Vec<(usize, f32)>;
 
-/// Partition faces into charts: faces are welded across a shared mesh edge
-/// unless that edge is a seam (a boundary edge, a crease above `angle_deg`, or
-/// a non-manifold edge).
-///
-/// Charts are ordered by their smallest face index and hold ascending face
-/// indices, exactly like the UV-island partition.
-fn chart_faces(mesh: &Mesh, angle_deg: f32) -> Vec<Vec<u32>> {
-    let n_faces = mesh.faces.len();
-    if n_faces == 0 {
-        return Vec::new();
-    }
+/// Every cut edge of the mesh: boundary edges, creases sharper than
+/// `angle_deg`, non-manifold edges, and the user's marked seams.
+fn cut_edges(mesh: &Mesh, angle_deg: f32) -> HashSet<(u32, u32)> {
     let angle = if angle_deg.is_finite() {
         angle_deg.max(0.0)
     } else {
         DEFAULT_SEAM_ANGLE
     };
-    let seams: HashSet<(u32, u32)> = uv_seams_from_angle(mesh, angle).into_iter().collect();
+    let n_pos = mesh.positions.len();
+    let mut cuts: HashSet<(u32, u32)> =
+        uv_seams_from_angle(mesh, angle).into_iter().collect();
+    // The user's marked seams cut in addition to the angle threshold. Entries
+    // left over from an edit are skipped here rather than rejected when they
+    // are marked: only an edge that still exists can be a cut.
+    for &[a, b] in &mesh.seams {
+        if a != b && (a as usize) < n_pos && (b as usize) < n_pos {
+            cuts.insert(if a < b { (a, b) } else { (b, a) });
+        }
+    }
+    cuts
+}
+
+/// Faces welded across every shared edge that is not a cut: the face groups one
+/// unwrap solves at a time. Charts are ordered by their smallest face index and
+/// hold ascending face indices, exactly like the UV-island partition.
+fn chart_faces(mesh: &Mesh, cuts: &HashSet<(u32, u32)>) -> Vec<Vec<u32>> {
+    let n_faces = mesh.faces.len();
+    if n_faces == 0 {
+        return Vec::new();
+    }
     let n_pos = mesh.positions.len();
 
     // Undirected position edges -> the faces using them, one entry per face.
@@ -82,10 +99,10 @@ fn chart_faces(mesh: &Mesh, angle_deg: f32) -> Vec<Vec<u32>> {
         }
     }
 
-    // Weld every pair of faces meeting on an edge that is not a seam.
+    // Weld every pair of faces meeting on an edge that is not a cut.
     let mut uf = UnionFind::new(n_faces);
     for (&key, users) in &edges {
-        if seams.contains(&key) {
+        if cuts.contains(&key) {
             continue;
         }
         for i in 0..users.len() {
@@ -112,44 +129,145 @@ fn chart_faces(mesh: &Mesh, angle_deg: f32) -> Vec<Vec<u32>> {
     charts
 }
 
-/// The distinct, ascending position indices used by a chart's faces.
-fn chart_vertices(mesh: &Mesh, faces: &[u32]) -> Vec<u32> {
-    let mut verts: Vec<u32> = Vec::new();
-    for &fi in faces {
-        let Some(face) = mesh.faces.get(fi as usize) else {
-            continue;
-        };
-        for c in &face.corners {
-            if (c.position as usize) < mesh.positions.len() {
-                verts.push(c.position);
+/// Per-corner welding: where each face's corner run starts, the position each
+/// corner names, and the welded UV-vertex root of each corner.
+///
+/// Corners meet — and share one UV — through a mesh edge that is not a cut. A
+/// seam therefore splits the corners along it, which is what lets a marked cut
+/// genuinely open a chart instead of pinning its two sides together.
+struct Corners {
+    offsets: Vec<usize>,
+    roots: Vec<u32>,
+}
+
+impl Corners {
+    fn build(mesh: &Mesh, cuts: &HashSet<(u32, u32)>) -> Self {
+        let mut offsets = Vec::with_capacity(mesh.faces.len() + 1);
+        let mut positions: Vec<u32> = Vec::new();
+        for face in &mesh.faces {
+            offsets.push(positions.len());
+            positions.extend(face.corners.iter().map(|c| c.position));
+        }
+        offsets.push(positions.len());
+
+        // Undirected edges, with the faces that use them (one entry per face).
+        let n_pos = mesh.positions.len();
+        let mut users: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            let cs = &face.corners;
+            for i in 0..cs.len() {
+                let (a, b) = (cs[i].position, cs[(i + 1) % cs.len()].position);
+                if a == b || a as usize >= n_pos || b as usize >= n_pos {
+                    continue;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                let list = users.entry(key).or_default();
+                if list.last() != Some(&(fi as u32)) {
+                    list.push(fi as u32);
+                }
             }
         }
+
+        let mut uf = UnionFind::new(positions.len());
+        for (&key, faces) in &users {
+            // A cut, or a non-manifold edge, does not weld the corners.
+            if cuts.contains(&key) || faces.len() != 2 {
+                continue;
+            }
+            let (fx, fy) = (faces[0] as usize, faces[1] as usize);
+            for position in [key.0, key.1] {
+                let (Some(cx), Some(cy)) = (
+                    corner_at(mesh, fx, position),
+                    corner_at(mesh, fy, position),
+                ) else {
+                    continue;
+                };
+                uf.union((offsets[fx] + cx) as u32, (offsets[fy] + cy) as u32);
+            }
+        }
+        let roots = (0..positions.len() as u32).map(|i| uf.find(i)).collect();
+        Self { offsets, roots }
     }
-    verts.sort_unstable();
-    verts.dedup();
-    verts
+
+    /// The global corner index of `face`'s `corner`.
+    fn corner(&self, face: usize, corner: usize) -> usize {
+        self.offsets[face] + corner
+    }
+}
+
+/// The first corner of `face` that names `position`.
+fn corner_at(mesh: &Mesh, face: usize, position: u32) -> Option<usize> {
+    mesh.faces
+        .get(face)?
+        .corners
+        .iter()
+        .position(|c| c.position == position)
+}
+
+/// A chart's UV vertices: one per welded corner group, in the order the chart
+/// meets them, with the world position of each group and the map from a global
+/// corner index to its local vertex.
+fn chart_uv_vertices(
+    mesh: &Mesh,
+    chart: &[u32],
+    corners: &Corners,
+) -> (Vec<Vec3>, HashMap<usize, usize>) {
+    let mut by_root: HashMap<u32, usize> = HashMap::new();
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut local_of_corner: HashMap<usize, usize> = HashMap::new();
+    for &fi in chart {
+        let fi = fi as usize;
+        let Some(face) = mesh.faces.get(fi) else { continue };
+        for ci in 0..face.corners.len() {
+            let corner = corners.corner(fi, ci);
+            let root = corners.roots[corner];
+            let local = *by_root.entry(root).or_insert_with(|| {
+                let position = mesh
+                    .positions
+                    .get(face.corners[ci].position as usize)
+                    .copied()
+                    .unwrap_or(Vec3::ZERO);
+                positions.push(position);
+                positions.len() - 1
+            });
+            local_of_corner.insert(corner, local);
+        }
+    }
+    (positions, local_of_corner)
 }
 
 /// The two chart vertices to pin: the farthest-apart pair on the chart
 /// boundary (or over every chart vertex when the chart has no boundary, as a
 /// closed solid does). `None` when the chart has fewer than two vertices.
-fn pin_vertices(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Option<(usize, usize)> {
-    if verts.len() < 2 {
+fn pin_vertices(
+    mesh: &Mesh,
+    faces: &[u32],
+    corners: &Corners,
+    positions: &[Vec3],
+    local_of_corner: &HashMap<usize, usize>,
+) -> Option<(usize, usize)> {
+    let n = positions.len();
+    if n < 2 {
         return None;
     }
-    let n_pos = mesh.positions.len();
-    // Count, inside the chart, how many of its faces use each position edge.
+    // Count, inside the chart, how many of its faces use each local edge.
     let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
     for &fi in faces {
         let Some(face) = mesh.faces.get(fi as usize) else {
             continue;
         };
-        let cs = &face.corners;
-        for i in 0..cs.len() {
-            let (a, b) = (cs[i].position, cs[(i + 1) % cs.len()].position);
-            if a == b || a as usize >= n_pos || b as usize >= n_pos {
+        let len = face.corners.len();
+        for i in 0..len {
+            let (Some(&a), Some(&b)) = (
+                local_of_corner.get(&corners.corner(fi as usize, i)),
+                local_of_corner.get(&corners.corner(fi as usize, (i + 1) % len)),
+            ) else {
+                continue;
+            };
+            if a == b {
                 continue;
             }
+            let (a, b) = (a as u32, b as u32);
             let key = if a < b { (a, b) } else { (b, a) };
             *counts.entry(key).or_default() += 1;
         }
@@ -162,31 +280,32 @@ fn pin_vertices(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Option<(usize, usi
     }
     boundary.sort_unstable();
     boundary.dedup();
-    let pool: Vec<u32> = if boundary.len() >= 2 { boundary } else { verts.to_vec() };
+    let pool: Vec<u32> = if boundary.len() >= 2 {
+        boundary
+    } else {
+        (0..n as u32).collect()
+    };
 
     // Deterministic sampling keeps the quadratic search bounded on big charts.
     let stride = (pool.len() / PIN_SAMPLE_LIMIT).max(1);
-    let mut best: Option<(usize, usize, f32)> = None;
+    let mut best: Option<(u32, u32, f32)> = None;
     for (i, &a) in pool.iter().enumerate() {
         if i % stride != 0 {
             continue;
         }
-        let pa = mesh.positions[a as usize];
+        let pa = positions[a as usize];
         for &b in pool.iter().skip(i + 1) {
-            let d = (mesh.positions[b as usize] - pa).length_squared();
+            let d = (positions[b as usize] - pa).length_squared();
             if best.is_none_or(|(_, _, best_d)| d > best_d) {
-                best = Some((a as usize, b as usize, d));
+                best = Some((a, b, d));
             }
         }
     }
     let (a, b, _) = best?;
-    // Chart-local indices (both exist because the pool is drawn from `verts`).
-    let ia = verts.binary_search(&(a as u32)).ok()?;
-    let ib = verts.binary_search(&(b as u32)).ok()?;
-    if ia == ib {
+    if a == b {
         return None;
     }
-    Some((ia, ib))
+    Some((a as usize, b as usize))
 }
 
 /// Fan-triangulate a chart and append its conformal residuals to `rows`.
@@ -196,9 +315,16 @@ fn pin_vertices(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Option<(usize, usi
 /// copy, which is the complex equation `(w_j − w_i)·z_k = (w_k − w_i)·z_j`;
 /// its real and imaginary parts are the two rows. Rows are weighted by
 /// `sqrt(area)` so the least-squares energy is area-weighted.
-fn add_chart_rows(mesh: &Mesh, faces: &[u32], local: &HashMap<u32, usize>, rows: &mut Vec<Row>) {
+fn add_chart_rows(
+    mesh: &Mesh,
+    faces: &[u32],
+    corners: &Corners,
+    local_of_corner: &HashMap<usize, usize>,
+    rows: &mut Vec<Row>,
+) {
     for &fi in faces {
-        let Some(face) = mesh.faces.get(fi as usize) else {
+        let fi = fi as usize;
+        let Some(face) = mesh.faces.get(fi) else {
             continue;
         };
         let positions: Option<Vec<Vec3>> = face
@@ -212,13 +338,14 @@ fn add_chart_rows(mesh: &Mesh, faces: &[u32], local: &HashMap<u32, usize>, rows:
         if positions.len() < 3 {
             continue;
         }
-        let Some(&li) = local.get(&face.corners[0].position) else {
+        let Some(&li) = local_of_corner.get(&corners.corner(fi, 0)) else {
             continue;
         };
         for t in 1..positions.len() - 1 {
-            let (Some(&lj), Some(&lk)) =
-                (local.get(&face.corners[t].position), local.get(&face.corners[t + 1].position))
-            else {
+            let (Some(&lj), Some(&lk)) = (
+                local_of_corner.get(&corners.corner(fi, t)),
+                local_of_corner.get(&corners.corner(fi, t + 1)),
+            ) else {
                 continue;
             };
             let p = [positions[0], positions[t], positions[t + 1]];
@@ -264,23 +391,26 @@ fn add_chart_rows(mesh: &Mesh, faces: &[u32], local: &HashMap<u32, usize>, rows:
 /// Falls back to a projection along the chart's average normal when the solve
 /// cannot produce finite values (a degenerate chart, for instance), so a chart
 /// always receives usable, in-range UVs.
-fn flatten_chart(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Vec<Vec2> {
-    let n = verts.len();
+fn flatten_chart(
+    mesh: &Mesh,
+    faces: &[u32],
+    corners: &Corners,
+    positions: &[Vec3],
+    local_of_corner: &HashMap<usize, usize>,
+) -> Vec<Vec2> {
+    let n = positions.len();
     if n == 0 {
         return Vec::new();
     }
     if n == 1 {
         return vec![Vec2::ZERO];
     }
-    let local: HashMap<u32, usize> =
-        verts.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-
-    let mut solved = solve_chart(mesh, faces, verts, &local);
+    let mut solved = solve_chart(mesh, faces, corners, positions, local_of_corner);
     if solved
         .as_ref()
         .is_none_or(|uvs| uvs.iter().any(|uv| !uv.is_finite()))
     {
-        solved = Some(project_chart(mesh, faces, verts));
+        solved = Some(project_chart(mesh, faces, positions));
     }
     let mut uvs = solved.unwrap_or_else(|| vec![Vec2::ZERO; n]);
     orient_and_fit(&mut uvs);
@@ -292,23 +422,22 @@ fn flatten_chart(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Vec<Vec2> {
 fn solve_chart(
     mesh: &Mesh,
     faces: &[u32],
-    verts: &[u32],
-    local: &HashMap<u32, usize>,
+    corners: &Corners,
+    positions: &[Vec3],
+    local_of_corner: &HashMap<usize, usize>,
 ) -> Option<Vec<Vec2>> {
     let mut rows: Vec<Row> = Vec::new();
-    add_chart_rows(mesh, faces, local, &mut rows);
+    add_chart_rows(mesh, faces, corners, local_of_corner, &mut rows);
     if rows.is_empty() {
         return None;
     }
-    let (ia, ib) = pin_vertices(mesh, faces, verts)?;
+    let (ia, ib) = pin_vertices(mesh, faces, corners, positions, local_of_corner)?;
 
-    let n = verts.len();
+    let n = positions.len();
     let unknowns = 2 * n;
     // Pin `a` at the origin and `b` a chart-width away along +u, so the solved
     // scale is the chart's own and later fitting only normalizes it.
-    let distance = (mesh.positions[verts[ib] as usize] - mesh.positions[verts[ia] as usize])
-        .length()
-        .max(1e-3);
+    let distance = (positions[ib] - positions[ia]).length().max(1e-3);
     let pinned = [
         (2 * ia, 0.0f32),
         (2 * ia + 1, 0.0),
@@ -434,7 +563,7 @@ fn solve_chart(
 
 /// Last-resort flattening: project the chart's vertices onto the plane of its
 /// area-weighted average normal. Angle-distorting, but always finite.
-fn project_chart(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Vec<Vec2> {
+fn project_chart(mesh: &Mesh, faces: &[u32], positions: &[Vec3]) -> Vec<Vec2> {
     let mut normal = Vec3::ZERO;
     for &fi in faces {
         if let Some(n) = crate::face_normal_opt(mesh, fi as usize) {
@@ -442,12 +571,9 @@ fn project_chart(mesh: &Mesh, faces: &[u32], verts: &[u32]) -> Vec<Vec2> {
         }
     }
     let (_, u, v) = projection_basis(normal);
-    verts
+    positions
         .iter()
-        .map(|&p| {
-            let position = mesh.positions.get(p as usize).copied().unwrap_or(Vec3::ZERO);
-            Vec2::new(position.dot(u), position.dot(v))
-        })
+        .map(|p| Vec2::new(p.dot(u), p.dot(v)))
         .collect()
 }
 
@@ -491,29 +617,29 @@ fn orient_and_fit(uvs: &mut [Vec2]) {
     }
 }
 
-/// Flatten every chart and install the result: one UV entry per chart vertex,
-/// so a vertex on a seam gets one entry in each chart that uses it. Charts are
-/// laid out in a `ceil(sqrt(charts))` square atlas, each fitted into its own
-/// cell with a small margin, so they never overlap.
+/// Flatten every chart and install the result: one UV entry per welded chart
+/// vertex, so a vertex on a seam gets one entry per side. Charts are laid out in
+/// a `ceil(sqrt(charts))` square atlas, each fitted into its own cell with a
+/// small margin, so they never overlap.
 pub(crate) fn uv_unwrap_lscm(mesh: &mut Mesh, angle_deg: f32) -> usize {
-    let charts = chart_faces(mesh, angle_deg);
+    let cuts = cut_edges(mesh, angle_deg);
+    let charts = chart_faces(mesh, &cuts);
     if charts.is_empty() {
         mesh.uvs.clear();
         return 0;
     }
+    let corners = Corners::build(mesh, &cuts);
 
-    // Reserve an entry for corners whose position index is out of range, so
-    // every corner still names a valid UV afterwards.
     let mut new_uvs: Vec<Vec2> = Vec::new();
     let mut base_of_chart: Vec<u32> = Vec::with_capacity(charts.len());
-    let mut verts_of_chart: Vec<Vec<u32>> = Vec::with_capacity(charts.len());
+    let mut local_of_chart: Vec<HashMap<usize, usize>> = Vec::with_capacity(charts.len());
     let grid = (charts.len() as f32).sqrt().ceil().max(1.0) as u32;
     let cell = 1.0 / grid as f32;
     let margin = cell * 0.02;
     let inner = cell - 2.0 * margin;
     for (k, chart) in charts.iter().enumerate() {
-        let verts = chart_vertices(mesh, chart);
-        let mut uvs = flatten_chart(mesh, chart, &verts);
+        let (positions, local_of_corner) = chart_uv_vertices(mesh, chart, &corners);
+        let mut uvs = flatten_chart(mesh, chart, &corners, &positions, &local_of_corner);
         let origin = Vec2::new((k as u32 % grid) as f32, (k as u32 / grid) as f32) * cell
             + Vec2::splat(margin);
         for uv in uvs.iter_mut() {
@@ -521,34 +647,19 @@ pub(crate) fn uv_unwrap_lscm(mesh: &mut Mesh, angle_deg: f32) -> usize {
         }
         base_of_chart.push(new_uvs.len() as u32);
         new_uvs.extend(uvs);
-        verts_of_chart.push(verts);
+        local_of_chart.push(local_of_corner);
     }
-    let needs_zero = charts.iter().any(|chart| {
-        chart.iter().any(|&fi| {
-            mesh.faces.get(fi as usize).is_some_and(|face| {
-                face.corners
-                    .iter()
-                    .any(|c| (c.position as usize) >= mesh.positions.len())
-            })
-        })
-    });
-    let zero_entry = needs_zero.then(|| {
-        new_uvs.push(Vec2::ZERO);
-        (new_uvs.len() - 1) as u32
-    });
 
     for (chart_index, chart) in charts.iter().enumerate() {
-        let verts = &verts_of_chart[chart_index];
         let base = base_of_chart[chart_index];
+        let local_of_corner = &local_of_chart[chart_index];
         for &fi in chart {
-            let Some(face) = mesh.faces.get_mut(fi as usize) else {
-                continue;
-            };
-            for c in face.corners.iter_mut() {
-                c.uv = match verts.binary_search(&c.position) {
-                    Ok(local) => base + local as u32,
-                    Err(_) => zero_entry.unwrap_or(0),
-                };
+            let fi = fi as usize;
+            let Some(face) = mesh.faces.get_mut(fi) else { continue };
+            for ci in 0..face.corners.len() {
+                let corner = corners.corner(fi, ci);
+                let local = local_of_corner.get(&corner).copied().unwrap_or(0);
+                face.corners[ci].uv = base + local as u32;
             }
         }
     }
@@ -577,6 +688,28 @@ mod tests {
             area += (uvs[i] - uvs[0]).perp_dot(uvs[i + 1] - uvs[0]) * 0.5;
         }
         area
+    }
+
+    /// Every UV edge of `mesh`, as the ratio of its UV length to its 3D length.
+    fn edge_ratios(mesh: &Mesh) -> Vec<f32> {
+        let mut ratios = Vec::new();
+        for [a, b] in mesh.edges() {
+            let Some(face) = mesh.faces.iter().find(|f| {
+                f.corners.iter().any(|c| c.position == a)
+                    && f.corners.iter().any(|c| c.position == b)
+            }) else {
+                continue;
+            };
+            let uv_at = |p: u32| {
+                let corner = face.corners.iter().find(|c| c.position == p).unwrap();
+                mesh.uvs[corner.uv as usize]
+            };
+            let world = (mesh.positions[b as usize] - mesh.positions[a as usize]).length();
+            if world > 1e-6 {
+                ratios.push((uv_at(b) - uv_at(a)).length() / world);
+            }
+        }
+        ratios
     }
 
     #[test]
@@ -618,12 +751,21 @@ mod tests {
         let long = (uvs[1] - uvs[0]).length();
         let short = (uvs[2] - uvs[1]).length();
         assert!((long - short * 2.0).abs() < 1e-3, "2:1 became {long}:{short}");
-        assert!((uvs[1] - uvs[0]).dot(uvs[2] - uvs[1]).abs() < 1e-3, "corners stay square");
+        assert!(
+            (uvs[1] - uvs[0]).dot(uvs[2] - uvs[1]).abs() < 1e-3,
+            "corners stay square"
+        );
         // The chart fills its cell along its longest side (the cell keeps a
         // 2% margin on every edge of the unit tile).
         let size = m.uv_bounds().unwrap().size();
-        assert!((size.max_element() - 0.96).abs() < 1e-3, "chart fills the tile: {size:?}");
-        assert!((size.min_element() - 0.768).abs() < 1e-3, "2:1 kept: {size:?}");
+        assert!(
+            (size.max_element() - 0.96).abs() < 1e-3,
+            "chart fills the tile: {size:?}"
+        );
+        assert!(
+            (size.min_element() - 0.768).abs() < 1e-3,
+            "2:1 kept: {size:?}"
+        );
     }
 
     #[test]
@@ -643,31 +785,16 @@ mod tests {
         m.add_face(&[0, 1, 2, 3]);
         m.add_face(&[1, 4, 5, 2]);
         assert_eq!(m.uv_unwrap_lscm(45.0), 1);
-        assert_eq!(m.uvs.len(), 6, "one entry per chart vertex");
+        assert_eq!(m.uvs.len(), 6, "one entry per welded chart vertex");
         // Every UV edge is the same multiple of its 3D length, which is what
         // makes a conformal map of a flat chart a similarity.
-        let mut ratios: Vec<f32> = Vec::new();
-        for edge in m.edges() {
-            let [a, b] = edge;
-            let Some(face) = m.faces.iter().find(|f| {
-                f.corners.iter().any(|c| c.position == a)
-                    && f.corners.iter().any(|c| c.position == b)
-            }) else {
-                continue;
-            };
-            let uv_at = |p: u32| {
-                let corner = face.corners.iter().find(|c| c.position == p).unwrap();
-                m.uvs[corner.uv as usize]
-            };
-            let world = (m.positions[b as usize] - m.positions[a as usize]).length();
-            let uv = (uv_at(b) - uv_at(a)).length();
-            if world > 1e-6 {
-                ratios.push(uv / world);
-            }
-        }
+        let ratios = edge_ratios(&m);
         assert!(ratios.len() >= 6, "the L-shape has seven edges");
         for ratio in &ratios {
-            assert!((ratio - ratios[0]).abs() < 1e-3, "distorted edge: {ratios:?}");
+            assert!(
+                (ratio - ratios[0]).abs() < 1e-3,
+                "distorted edge: {ratios:?}"
+            );
         }
     }
 
@@ -743,25 +870,7 @@ mod tests {
         let mut m = bent_strip(8, 2.4);
         assert_eq!(m.uv_unwrap_lscm(180.0), 1, "the crease is far above 180°");
         assert_uv_indices_valid(&m);
-        let mut ratios: Vec<f32> = Vec::new();
-        for edge in m.edges() {
-            let [a, b] = edge;
-            let Some(face) = m.faces.iter().find(|f| {
-                f.corners.iter().any(|c| c.position == a)
-                    && f.corners.iter().any(|c| c.position == b)
-            }) else {
-                continue;
-            };
-            let uv_at = |p: u32| {
-                let corner = face.corners.iter().find(|c| c.position == p).unwrap();
-                m.uvs[corner.uv as usize]
-            };
-            let world = (m.positions[b as usize] - m.positions[a as usize]).length();
-            let uv = (uv_at(b) - uv_at(a)).length();
-            if world > 1e-6 {
-                ratios.push(uv / world);
-            }
-        }
+        let ratios = edge_ratios(&m);
         assert!(ratios.len() > 10);
         for ratio in &ratios {
             assert!(
@@ -795,6 +904,52 @@ mod tests {
             assert!((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y));
         }
         assert!(m.uv_bounds().unwrap().size().max_element() > 0.9);
+    }
+
+    #[test]
+    fn a_marked_seam_opens_a_closed_ring() {
+        // The cylinder wall is an annulus: the angle threshold alone cannot
+        // open it, so the flattening distorts. Marking one vertical edge splits
+        // the corners along it and turns the wall into a developable strip,
+        // which must unroll exactly.
+        let mut m = open_cylinder(8);
+        assert!(m.mark_seam(0, 1), "the wall's vertical edge at angle 0");
+        assert_eq!(m.uv_unwrap_lscm(180.0), 1, "the cut does not split the chart");
+        assert_uv_indices_valid(&m);
+        // The rim edges are cuts too, so only the vertical edges weld: 16
+        // welded rim vertices along the strip, plus the two corners on face 7's
+        // side of the cut, which get their own entries instead of face 0's.
+        assert_eq!(m.uvs.len(), 18, "the cut's two sides are separate entries");
+        let ratios = edge_ratios(&m);
+        assert!(ratios.len() > 16);
+        for ratio in &ratios {
+            assert!(
+                (ratio - ratios[0]).abs() < 1e-2,
+                "an opened ring must unroll isometrically: {ratios:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn marked_seams_cut_where_the_angle_would_not() {
+        // Above every crease the cube is one chart; marking its edges cuts it
+        // into the six faces exactly as a low threshold would.
+        let mut m = cube();
+        let edges = m.edges();
+        assert_eq!(edges.len(), 12);
+        for [a, b] in edges {
+            assert!(m.mark_seam(a, b));
+        }
+        assert_eq!(m.uv_unwrap_lscm(180.0), 6);
+        assert_eq!(m.uvs.len(), 24, "a seam vertex gets one entry per chart");
+        assert_uv_indices_valid(&m);
+        for face in 0..6 {
+            let uvs = face_uvs(&m, face);
+            let sides: Vec<f32> = (0..4)
+                .map(|i| (uvs[(i + 1) % 4] - uvs[i]).length())
+                .collect();
+            assert!((sides[0] - sides[1]).abs() < 1e-3, "face {face}: {sides:?}");
+        }
     }
 
     #[test]

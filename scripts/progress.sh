@@ -39,7 +39,7 @@ rust_loc=$(find crates -name '*.rs' -print0 | xargs -0 cat | wc -l | tr -d ' ')
 # reference app, and 0 means not started.
 
 AREAS=$(cat <<'DATA'
-Data model (nodes, mesh, selection, undo, tools)|87|Engine
+Data model (nodes, mesh, selection, undo, tools)|88|Engine
 Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII)|82|Engine
 Modeling ops (extrude, inset, bevel, mirror, weld, deformers)|80|Engine
 Boolean CSG|82|Engine
@@ -47,10 +47,10 @@ Generators & algorithms (primitives, Catmull-Clark, noise, L-systems)|80|Engine
 Materials & textures|78|Engine
 Animation (tracks, clips, playback, key editing)|78|Engine
 Rigging & skinning|79|Engine
-UV math (project, unwrap, pack, edits)|92|Engine
+UV math (project, unwrap, pack, edits)|94|Engine
 GPU viewport (depth, shading, grid, gizmo, multi-view)|95|UI
 Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking)|100|UI
-UV editor UI|78|UI
+UV editor UI|80|UI
 Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory)|78|UI
 Import/export UX|78|UI
 Plugin / service host|64|UI

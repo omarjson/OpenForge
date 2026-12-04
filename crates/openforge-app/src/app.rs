@@ -3391,6 +3391,7 @@ impl OpenForgeApp {
         // The picked edges over that, in the element highlight (edge level
         // editing aid): drawn last so the bold line wins where they overlap.
         self.paint_selected_edges(&painter, rect, pane);
+        self.paint_seams(&painter, rect, pane);
         // The transform gizmo sits above the geometry so its handles stay
         // grabbable even when they overlap the mesh — and it belongs to the
         // pane the tools work through.
@@ -5994,6 +5995,7 @@ impl OpenForgeApp {
 
         self.paint_vertex_dots(&painter, rect, pane);
         self.paint_selected_edges(&painter, rect, pane);
+        self.paint_seams(&painter, rect, pane);
         // The gizmo and the marquee belong to the pane the tools work
         // through.
         if pane == self.active_pane {
@@ -6094,6 +6096,55 @@ impl OpenForgeApp {
                         egui::pos2(rect.left() + pb.0, rect.top() + pb.1),
                     ],
                     egui::Stroke::new(3.0_f32, element_selected_color()),
+                );
+            }
+        }
+    }
+
+    /// Every marked UV seam of the visible meshes, drawn as a warm line over
+    /// whichever backend painted the frame.
+    ///
+    /// A seam is a cut rather than a selection, so it is drawn at every level.
+    /// Like the selected-edge aid the lines sit on top of the shading,
+    /// unoccluded: they are an editing aid, not part of the shaded image.
+    fn paint_seams(&mut self, painter: &egui::Painter, rect: egui::Rect, pane: usize) {
+        let ids: Vec<NodeId> = self
+            .scene
+            .iter()
+            .filter(|n| {
+                n.is_mesh() && n.visible && n.mesh().is_some_and(|m| !m.seams.is_empty())
+            })
+            .map(|n| n.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let size = [rect.width(), rect.height()];
+        let aspect = size[0] / size[1].max(1.0);
+        let vp = self.cameras[pane].view_proj(aspect);
+        for id in ids {
+            let Ok(world) = self.scene.world_matrix(id) else { continue };
+            let Ok(node) = self.scene.get(id) else { continue };
+            let Some(mesh) = node.mesh() else { continue };
+            for &[a, b] in &mesh.seams {
+                let (Some(pa), Some(pb)) = (
+                    mesh.positions.get(a as usize),
+                    mesh.positions.get(b as usize),
+                ) else {
+                    continue;
+                };
+                let (Some(pa), Some(pb)) = (
+                    viewport::project(vp, world.transform_point3(*pa), size),
+                    viewport::project(vp, world.transform_point3(*pb), size),
+                ) else {
+                    continue;
+                };
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + pa.0, rect.top() + pa.1),
+                        egui::pos2(rect.left() + pb.0, rect.top() + pb.1),
+                    ],
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 150, 70)),
                 );
             }
         }
@@ -7201,6 +7252,23 @@ impl OpenForgeApp {
                     m.uv_unwrap_lscm(angle);
                 });
             }
+            ui.separator();
+            let edges_selected = self.selection.level == SelectLevel::Edge
+                && self.selection.total_element_count() > 0;
+            if ui
+                .add_enabled(edges_selected, egui::Button::new("Mark Seam"))
+                .on_hover_text("Cut the unwrap along the selected edges")
+                .clicked()
+            {
+                self.mark_seam_selected();
+            }
+            if ui
+                .add_enabled(has_faces, egui::Button::new("Clear Seams"))
+                .on_hover_text("Remove every marked seam from the selected meshes")
+                .clicked()
+            {
+                self.clear_seams_selected();
+            }
         });
 
         ui.horizontal(|ui| {
@@ -7600,6 +7668,66 @@ impl OpenForgeApp {
             )
         } else {
             format!("Welded {welded} cluster(s) of UVs.")
+        };
+    }
+
+    /// Mark every selected edge as a UV seam, as one undo entry.
+    fn mark_seam_selected(&mut self) {
+        self.edit_seams("Mark Seam", true);
+    }
+
+    /// Drop every marked seam of the selected meshes, as one undo entry.
+    fn clear_seams_selected(&mut self) {
+        self.edit_seams("Clear Seams", false);
+    }
+
+    /// Mark (or clear) seams on the selected meshes.
+    ///
+    /// Seams are position-index pairs, so the edge *indices* the edge level
+    /// selected are resolved through `Mesh::edges` first — the one edge list
+    /// the whole app numbers edges by. Clearing needs no selection: every seam
+    /// on the selected meshes goes.
+    fn edit_seams(&mut self, label: &str, mark: bool) {
+        if mark && self.selection.level != SelectLevel::Edge {
+            self.status = "Mark Seam is an edge-level command — switch to the edge level first."
+                .to_string();
+            return;
+        }
+        let ids: Vec<NodeId> = self.selection.selected_nodes().collect();
+        let mut affected = 0usize;
+        self.with_edit(label, |app| {
+            for id in ids {
+                let selected: Vec<u32> = app
+                    .selection
+                    .selected_elements(id)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                let Ok(node) = app.scene.get_mut(id) else { continue };
+                let Some(mesh) = node.mesh_mut() else { continue };
+                if mark {
+                    let edges = mesh.edges();
+                    for index in selected {
+                        if let Some([a, b]) = edges.get(index as usize).copied() {
+                            if mesh.mark_seam(a, b) {
+                                affected += 1;
+                            }
+                        }
+                    }
+                } else {
+                    affected += mesh.clear_seams();
+                }
+            }
+        });
+        self.status = if mark {
+            if affected == 0 {
+                "No new seams — select edges at the edge level first.".to_string()
+            } else {
+                format!("Marked {affected} seam edge(s).")
+            }
+        } else if affected == 0 {
+            "No seams to clear.".to_string()
+        } else {
+            format!("Cleared {affected} seam(s).")
         };
     }
 
@@ -9302,6 +9430,42 @@ mod tests {
         app.selection.clear_elements();
         app.select_edge_rings();
         assert_eq!(app.status, "Select an edge to walk from.");
+    }
+
+    #[test]
+    fn marking_selected_edges_records_seams_and_clearing_drops_them() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Grid", face_grid());
+        app.selection.level = SelectLevel::Edge;
+        app.selection.select_node(id);
+        app.selection.set_elements(id, [0u32, 1]);
+
+        app.mark_seam_selected();
+        let (edges, seams) = {
+            let mesh = app.scene.get(id).unwrap().mesh().unwrap();
+            (mesh.edges(), mesh.seams.clone())
+        };
+        assert_eq!(seams, vec![edges[0], edges[1]], "the picked edges became seams");
+        assert_eq!(app.status, "Marked 2 seam edge(s).");
+
+        // The same edges again change nothing and say so.
+        app.mark_seam_selected();
+        assert_eq!(app.scene.get(id).unwrap().mesh().unwrap().seams, seams);
+        assert_eq!(app.status, "No new seams — select edges at the edge level first.");
+
+        // Clearing takes every seam on the selected mesh, at any level.
+        app.selection.level = SelectLevel::Face;
+        app.clear_seams_selected();
+        assert!(app.scene.get(id).unwrap().mesh().unwrap().seams.is_empty());
+        assert_eq!(app.status, "Cleared 2 seam(s).");
+        app.clear_seams_selected();
+        assert_eq!(app.status, "No seams to clear.");
+
+        // Marking itself is an edge-level command.
+        app.mark_seam_selected();
+        assert!(app.status.contains("edge level"), "{}", app.status);
+        assert!(app.scene.get(id).unwrap().mesh().unwrap().seams.is_empty());
     }
 
     #[test]

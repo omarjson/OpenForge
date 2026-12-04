@@ -6,7 +6,7 @@
 OpenForge — progress toward ZModeler parity
 
 ENGINE
-  Data model (nodes, mesh, selection, undo, tools)     █████████████████░░░  87%
+  Data model (nodes, mesh, selection, undo, tools)     █████████████████░░░  88%
   Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII) ████████████████░░░░  82%
   Modeling ops (extrude, inset, bevel, mirror, weld, deformers) ████████████████░░░░  80%
   Boolean CSG                                          ████████████████░░░░  82%
@@ -14,12 +14,12 @@ ENGINE
   Materials & textures                                 ███████████████░░░░░  78%
   Animation (tracks, clips, playback, key editing)     ███████████████░░░░░  78%
   Rigging & skinning                                   ███████████████░░░░░  79%
-  UV math (project, unwrap, pack, edits)               ██████████████████░░  92%
+  UV math (project, unwrap, pack, edits)               ██████████████████░░  94%
 
 APPLICATION SURFACE
   GPU viewport (depth, shading, grid, gizmo, multi-view) ███████████████████░  95%
   Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking) ████████████████████ 100%
-  UV editor UI                                         ███████████████░░░░░  78%
+  UV editor UI                                         ████████████████░░░░  80%
   Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory) ███████████████░░░░░  78%
   Import/export UX                                     ███████████████░░░░░  78%
   Plugin / service host                                ████████████░░░░░░░░  64%
@@ -27,8 +27,8 @@ APPLICATION SURFACE
 
   OVERALL (unweighted mean of 16 areas)                ███████████████░░░░░  79%
 
-Measured from the repo: 13 crates · 809 test fns · 48,500 lines of Rust
-Exact mean of the curated area scores: 79.4% (sum 1271 over 16 areas)
+Measured from the repo: 13 crates · 814 test fns · 48,958 lines of Rust
+Exact mean of the curated area scores: 79.7% (sum 1276 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 
