@@ -8,6 +8,8 @@
 //!   and per-selection transforms for an interactive editor).
 //! * [`unwrap`] — seam detection by dihedral angle and a simple grid atlas
 //!   repack for UV islands.
+//! * [`lscm`] — chart flattening by least-squares conformal maps: the mesh is
+//!   cut at its seams and every chart is unwrapped without angle distortion.
 //! * [`islands`] — UV-island detection by UV continuity and per-island
 //!   packing into a grid atlas.
 //!
@@ -32,6 +34,7 @@
 
 mod edit;
 mod islands;
+mod lscm;
 mod project;
 mod unwrap;
 
@@ -119,6 +122,29 @@ pub trait UvOps {
     /// Islands beyond `grid * grid` cells wrap around to earlier cells (so
     /// they overlap); `grid == 0` is a no-op.
     fn uv_repack(&mut self, grid: u32);
+
+    /// Flatten every chart with a least-squares conformal map (LSCM).
+    ///
+    /// Charts are the face groups a seam cut leaves: faces are welded across a
+    /// shared mesh edge unless that edge is a seam (a boundary edge, a crease
+    /// sharper than `angle_deg`, or a non-manifold edge), so a low threshold
+    /// splits at every crease and a threshold above the sharpest crease leaves
+    /// a closed mesh as a single chart. Each chart is unwrapped by minimising
+    /// its triangles' conformal (angle) energy, with two chart vertices pinned,
+    /// then fitted into the unit square preserving its aspect ratio. Every
+    /// chart is independent, so charts overlap until they are packed (see
+    /// [`uv_pack_islands`](Self::uv_pack_islands), which reads them back as UV
+    /// islands).
+    ///
+    /// One UV entry is installed per chart vertex — a vertex on a seam gets one
+    /// entry in each chart that uses it. Positions, normals and faces are left
+    /// untouched, and every corner's `uv` index stays valid. A non-finite
+    /// `angle_deg` is read as `0.0`; a degenerate chart falls back to a planar
+    /// projection rather than leaving non-finite UVs.
+    ///
+    /// Returns the number of charts; an empty mesh leaves the UVs empty and
+    /// returns `0`.
+    fn uv_unwrap_lscm(&mut self, angle_deg: f32) -> usize;
 
     /// Detect seam edges: edges on a boundary (used by a single face), edges
     /// whose adjacent face-normal angle exceeds `angle_deg`, and
@@ -265,6 +291,10 @@ impl UvOps for Mesh {
 
     fn uv_repack(&mut self, grid: u32) {
         unwrap::uv_repack(self, grid);
+    }
+
+    fn uv_unwrap_lscm(&mut self, angle_deg: f32) -> usize {
+        lscm::uv_unwrap_lscm(self, angle_deg)
     }
 
     fn uv_seams_from_angle(&self, angle_deg: f32) -> Vec<(u32, u32)> {

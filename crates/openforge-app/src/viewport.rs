@@ -1103,26 +1103,16 @@ pub struct SnapCandidate {
     pub segment: Option<SnapSegment>,
 }
 
-/// Every vertex a drag may snap to: the vertices of the visible, unfrozen
-/// meshes, projected to screen, minus the geometry the drag itself carries.
+/// Every piece of geometry a drag may snap to, for one kind of target: the
+/// vertices, edges, midpoints or face centres of the visible, unfrozen meshes,
+/// projected to screen, minus the geometry the drag itself carries.
 ///
 /// `moving_nodes` are the nodes whose vertices all move (object-level drags);
 /// `moving_vertices` are the individual vertices that move (element-level
 /// drags, which may be a subset of their node, so the rest of that node stays
-/// a valid target).
-pub fn snap_candidates(
-    scene: &mut Scene,
-    moving_nodes: &[NodeId],
-    moving_vertices: &[(NodeId, u32)],
-    vp: Mat4,
-    size: [f32; 2],
-) -> Vec<SnapCandidate> {
-    snap_candidates_kind(scene, moving_nodes, moving_vertices, vp, size, SnapKind::Vertex)
-}
-
-/// [`snap_candidates`] for one kind of geometry. Edges and faces are built
-/// from the same visible, unfrozen meshes after the carried geometry is
-/// excluded, so a drag never snaps to the thing it is moving.
+/// a valid target). Edges and faces are built from the same meshes after the
+/// carried geometry is excluded, so a drag never snaps to the thing it is
+/// moving.
 pub fn snap_candidates_kind(
     scene: &mut Scene,
     moving_nodes: &[NodeId],
@@ -1723,7 +1713,8 @@ mod tests {
         scene.get_mut(frozen).unwrap().frozen = true;
 
         let size = [400.0, 400.0];
-        let candidates = snap_candidates(&mut scene, &[], &[], looking_down_z(), size);
+        let candidates =
+            snap_candidates_kind(&mut scene, &[], &[], looking_down_z(), size, SnapKind::Vertex);
         assert_eq!(candidates.len(), 4, "only the visible, unfrozen quad offers vertices");
         assert!(candidates.iter().all(|c| c.node == quad_id));
 
@@ -1750,14 +1741,21 @@ mod tests {
 
         // An object-level drag moves every vertex of its node, so that node
         // offers nothing to snap to.
-        let without_a = snap_candidates(&mut scene, &[a], &[], vp, size);
+        let without_a = snap_candidates_kind(&mut scene, &[a], &[], vp, size, SnapKind::Vertex);
         assert_eq!(without_a.len(), 4);
         assert!(without_a.iter().all(|c| c.node == b));
 
         // An element-level drag moves only the vertices it lists: the rest of
         // the same mesh stays snappable, which is what makes welding the
         // selected vertices onto their neighbours work.
-        let some = snap_candidates(&mut scene, &[], &[(b, 0), (b, 3)], vp, size);
+        let some = snap_candidates_kind(
+            &mut scene,
+            &[],
+            &[(b, 0), (b, 3)],
+            vp,
+            size,
+            SnapKind::Vertex,
+        );
         assert_eq!(some.len(), 6, "four of A plus the two untouched corners of B");
         let b_vertices: Vec<u32> = some
             .iter()
@@ -1773,7 +1771,8 @@ mod tests {
         let mut scene = Scene::new();
         scene.create_mesh("quad", quad(0.0));
         let size = [400.0, 400.0];
-        let candidates = snap_candidates(&mut scene, &[], &[], looking_down_z(), size);
+        let candidates =
+            snap_candidates_kind(&mut scene, &[], &[], looking_down_z(), size, SnapKind::Vertex);
         let corner = candidates
             .iter()
             .find(|c| c.world.x < 0.0 && c.world.y < 0.0)

@@ -42,7 +42,7 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 - CI: `gh run list --repo omarjson/OpenForge`; each run is ~3–5 min across 7
   jobs. Watch with `gh run watch <id> --repo omarjson/OpenForge --exit-status`.
 
-## 4. Repo layout — 13 crates (761 `#[test]` fns; 764 tests pass, 2 doc-tests ignored)
+## 4. Repo layout — 13 crates (809 `#[test]` fns; 812 tests pass, 2 doc-tests ignored)
 
 | Crate | Tests | Purpose |
 |-------|-------|---------|
@@ -53,7 +53,7 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 | `openforge-render` | 105 | Camera/vertex/uniform plumbing — the orbit camera also carries the **orthographic** projection and its own up vector, which is what makes the GPU image agree with the CPU picking rays in an axis view (#38) — **plus the wgpu viewport backend** (`gpu` feature): offscreen color+depth target (multi-sampled when supported), scene/grid/edge/gizmo pipelines, **a material texture array the scene pass samples per face — four map layers per vertex (diffuse, normal, specular, emissive) over three reserved identity layers, with the per-material specular colour/exponent and emissive colour riding the same vertex and the tangent frame read back from each fragment's own position and UVs**, **an ID pass that resolves exactly what the frame draws when picking — faces as triangles, edges as lines, vertices as points, through a click patch or a whole rectangle** (`pick.rs` holds the geometry/element table/patch maths), frame stats. |
 | `openforge-animation` | 54 | Keyframe tracks, interpolation, clips, player — and the key *editing* maths: `Track::retime_key`/`index_at`, `TransformTrack::key_times`/`retime_keys`/`remove_keys_at` (the timeline's columns). |
 | `openforge-algorithms` | 24 | Primitives, Catmull-Clark, Perlin/fBm noise, L-systems. |
-| `openforge-uv` | 56 | Planar/cylindrical/spherical/box projections, unwrap, pack, **UV islands by continuity with per-island atlas packing** (`islands.rs`), per-selection affine edits for the UV editor, and island-scale edits (`edit.rs`): **weld** pulls UVs to their cluster average (the island walk reads positions, so a weld makes two patches one), **split** gives selected faces private copies of corners they share outside the set, **mirror** reflects a selection about its own bounds. |
+| `openforge-uv` | 73 | Planar/cylindrical/spherical/box projections, unwrap, pack, **UV islands by continuity with per-island atlas packing** (`islands.rs`), per-selection affine edits for the UV editor, island-scale edits (`edit.rs`): **weld** pulls UVs to their cluster average (the island walk reads positions, so a weld makes two patches one), **split** gives selected faces private copies of corners they share outside the set, **mirror** reflects a selection about its own bounds — and **a real unwrap** (`lscm.rs`): charts cut at a seam angle, each flattened by a least-squares conformal map (Jacobi-preconditioned conjugate gradients, two pinned vertices) and laid out in its own atlas cell. |
 | `openforge-boolean` | 23 | BSP CSG: union/subtract/intersect, watertight output, volume/watertight checks — **run in normalized `f64` space, so the tolerances are relative to the model and the same geometry gives the same answer at any scale (#40)**, with the result's shared vertices welded by tolerance rather than by a rounding grid, slivers kept rather than dropped (dropping them left holes in every boolean over curved solids), and the T-junction pass fed by a grid instead of a quadratic walk. |
 | `openforge-rig` | 29 | Skeletal rigging + linear-blend skinning: bones, hierarchy, bind/pose, `SkinWeights` (with the weight *editing* maths: `assign`, `blend`, `smooth`), `skin_mesh`. |
 | `openforge-plugin` | 18 | The plugin host: a service registry, a tool registry (factories, not shared instances) and a format-filter registry that dispatches import/export on an extension. The engine's own tools and formats are ordinary plugins registered here. |
@@ -397,9 +397,9 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 ## 7. Current state & what's next
 
 **State:** every commit since baseline `2a201c8` is landed on `main`. Full
-workspace builds with **0 warnings**, **798 tests pass** (795 `#[test]`
+workspace builds with **0 warnings**, **812 tests pass** (809 `#[test]`
 functions plus 3 doc-tests, 2 more ignored), CI green on all 3 platforms.
-Fifty-four work-streams are done — the engine layer from the **wgpu
+Fifty-five work-streams are done — the engine layer from the **wgpu
 viewport** (#1) through **textures end to end** (#11), then the application
 surface from **sub-object picking that matches the drawn frame** (#12)
 through **gizmo axes modes and a placed pivot** (#39), **boolean CSG that
@@ -417,6 +417,24 @@ plus a progress report:
   because parity has no machine-checkable definition. Run it after every
   work-stream and re-score the area you touched.
 
+- **A real unwrap: least-squares conformal charts (#55).** `openforge-uv`
+  gained `lscm.rs` and `UvOps::uv_unwrap_lscm`: the mesh is cut into charts at
+  the seam angle (`0` cuts every crease, `180` leaves only boundaries and
+  non-manifold edges), and each chart is flattened by minimising its
+  triangles' conformal energy — a sparse least-squares system solved with
+  Jacobi-preconditioned conjugate gradients, two chart vertices pinned, then
+  oriented and fitted into its own cell of a `ceil(sqrt(charts))` atlas. A
+  vertex on a seam gets one UV entry per chart. A chart with no usable triangle
+  falls back to a planar projection instead of emitting non-finite UVs, and
+  positions, normals and faces are never touched. The UV panel gained an
+  Unwrap button and a seam-angle field. **14 tests**: a planar quad stays a
+  square, a 2:1 rectangle stays 2:1, an L-shape and a bent strip unroll
+  isometrically, a cube cuts into six unit-square charts in their own cells, a
+  closed cube and a closed cylinder ring stay finite and non-degenerate,
+  unwrap is scale-invariant and deterministic, and empty/degenerate input is
+  safe. Also removed the now-unused `viewport::snap_candidates` wrapper
+  (`snap_candidates_kind` is the one entry point), clearing the leftover
+  dead-code warning.
 - **Scale-aware island packing (#54).** `uv_pack_islands_preserving_scale`
   uses one shared scale — the tightest fit over all islands — so a small
   island stays small next to a large one instead of both being blown up to
@@ -2453,9 +2471,11 @@ Prioritized next steps:
    plus per-island packing (#12), the island-scale tools — weld, split, mirror,
    grid snap (#23) — and the live link between the canvas and the 3D view's
    face selection (#42, with a per-face material assignable from the canvas)
-   landed, and packing can now either fill each cell or keep the islands'
-   relative sizes (#54); still missing: a real **unwrap** (the project's
-   unwrap is a plain projection), and baking a texture into the layout.
+   landed, packing can either fill each cell or keep the islands' relative
+   sizes (#54), and there is now a real **LSCM unwrap** with an adjustable
+   seam angle (#55). Still missing: **user-marked seams** (a chart is cut only
+   by the angle threshold, so a smooth closed ring such as a cylinder wall
+   flattens with distortion) and baking a texture into the layout.
 5. **Deepen the plugin host.** The host is in, the app goes through it and the
    toolbar and hotkeys now walk the tool registry (#26), but two pieces are
    still hard-wired: a `Service` carries a name and a description rather than

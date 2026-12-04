@@ -7176,6 +7176,34 @@ impl OpenForgeApp {
         });
 
         ui.horizontal(|ui| {
+            ui.label("Unwrap:");
+            ui.add(
+                egui::DragValue::new(&mut self.uv.seam_angle)
+                    .range(0.0..=180.0)
+                    .suffix("°")
+                    .prefix("seam "),
+            )
+            .on_hover_text(
+                "Creases sharper than this become chart seams; 180 leaves only boundaries",
+            );
+            // A real unwrap rather than a projection: every chart is flattened
+            // by a least-squares conformal map, then the charts are laid out in
+            // their own atlas cells.
+            if ui
+                .add_enabled(has_faces, egui::Button::new("Unwrap"))
+                .on_hover_text(
+                    "Cut at the seam angle and flatten each chart with a least-squares conformal map",
+                )
+                .clicked()
+            {
+                let angle = self.uv.seam_angle;
+                self.uv_apply(id, "UV Unwrap", move |m| {
+                    m.uv_unwrap_lscm(angle);
+                });
+            }
+        });
+
+        ui.horizontal(|ui| {
             ui.label("Edit:");
             if ui.add_enabled(has_uvs, egui::Button::new("Normalize")).clicked() {
                 self.uv_apply(id, "UV Normalize", |m| m.uv_normalize());
