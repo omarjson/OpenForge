@@ -370,6 +370,11 @@ pub struct OpenForgeApp {
     /// Which way the gizmo's handles point: the world's axes, the selected
     /// node's own, or the screen's.
     axes: gizmo::Axes,
+    /// Whether a sub-object drag also carries the vertices around the selection,
+    /// fading out with the distance (proportional editing).
+    soft_selection: bool,
+    /// How far that fade reaches, in world units.
+    soft_radius: f32,
     /// A pivot the user placed: while it is set the gizmo sits there and
     /// rotations and scales turn about it, whatever the selection does. `None`
     /// means the gizmo follows the selection's own centre.
@@ -510,6 +515,8 @@ impl OpenForgeApp {
             window_size: [1280.0, 800.0],
             select_through: false,
             axes: gizmo::Axes::World,
+            soft_selection: false,
+            soft_radius: 1.0,
             pivot: None,
             cursor_ray: None,
             deform_axis: 1,
@@ -2642,10 +2649,28 @@ impl OpenForgeApp {
     fn gizmo_targets(&mut self, nodes: &[NodeId]) -> gizmo::Targets {
         let vertices = viewport::selected_vertices(&mut self.scene, &self.selection);
         if !vertices.is_empty() {
+            // Soft selection is resolved once, when the drag begins: the
+            // weights belong to the geometry the user grabbed.
+            let soft = self.soft_selection && self.soft_radius > 0.0;
+            let radius = self.soft_radius;
             return gizmo::Targets::Vertices(
                 vertices
                     .into_iter()
-                    .map(|(node, positions)| gizmo::VertexTarget { node, positions })
+                    .map(|(node, positions)| {
+                        let soft = if soft {
+                            let world = self.scene.world_matrix(node).ok();
+                            let mesh = self.scene.get(node).ok().and_then(|n| n.mesh());
+                            match (world, mesh) {
+                                (Some(world), Some(mesh)) => {
+                                    gizmo::soft_targets(mesh, world, &positions, radius)
+                                }
+                                _ => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        gizmo::VertexTarget { node, positions, soft }
+                    })
                     .collect(),
             );
         }
@@ -4447,6 +4472,31 @@ impl OpenForgeApp {
                     {
                         self.set_axes(axes);
                     }
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.soft_selection, "Soft")
+                    .on_hover_text(
+                        "Proportional editing: a sub-object drag carries the vertices within \
+                         the radius too, fading out with the distance",
+                    )
+                    .clicked()
+                {
+                    self.status = if self.soft_selection {
+                        format!("Soft selection on, radius {}.", self.soft_radius)
+                    } else {
+                        "Soft selection off.".to_string()
+                    };
+                }
+                if self.soft_selection {
+                    ui.add(
+                        egui::DragValue::new(&mut self.soft_radius)
+                            .speed(0.02)
+                            .range(0.01..=100.0)
+                            .fixed_decimals(2)
+                            .prefix("r "),
+                    )
+                    .on_hover_text("World-unit radius of the falloff");
                 }
             });
             // Second row: selection tools, at every level.
@@ -9466,6 +9516,34 @@ mod tests {
         app.mark_seam_selected();
         assert!(app.status.contains("edge level"), "{}", app.status);
         assert!(app.scene.get(id).unwrap().mesh().unwrap().seams.is_empty());
+    }
+
+    #[test]
+    fn soft_selection_carries_nearby_vertices_with_a_falloff() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Grid", face_grid());
+        app.selection.level = SelectLevel::Vertex;
+        app.selection.select_node(id);
+        app.selection.select_elements(id, [0u32]);
+
+        let targets = |app: &mut OpenForgeApp| match app.gizmo_targets(&[id]) {
+            gizmo::Targets::Vertices(targets) => targets,
+            other => panic!("a vertex selection drags vertices: {other:?}"),
+        };
+        assert!(targets(&mut app)[0].soft.is_empty(), "soft selection is off by default");
+
+        app.soft_selection = true;
+        app.soft_radius = 2.0;
+        let targets = targets(&mut app);
+        let target = &targets[0];
+        assert_eq!(target.positions, vec![(0, Vec3::ZERO)]);
+        let weight = |vi: u32| target.soft.iter().find(|(i, _, _)| *i == vi).map(|(_, _, w)| *w);
+        assert!((weight(1).unwrap() - 0.5).abs() < 1e-5, "one unit out at r 2");
+        assert!((weight(3).unwrap() - 0.5).abs() < 1e-5);
+        let diagonal = weight(4).unwrap();
+        assert!(diagonal > 0.1 && diagonal < 0.3, "the diagonal fades further: {diagonal}");
+        assert_eq!(weight(2), None, "two units out, on the radius");
     }
 
     #[test]

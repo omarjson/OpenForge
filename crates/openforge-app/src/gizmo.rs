@@ -14,6 +14,7 @@ use crate::viewport::{self, Camera};
 use eframe::egui;
 use glam::{Mat4, Quat, Vec3};
 use openforge_core::math::{Ray, Transform};
+use openforge_core::mesh::Mesh;
 use openforge_core::scene::Scene;
 use openforge_core::tool::TransformMode;
 use openforge_core::NodeId;
@@ -872,8 +873,55 @@ pub fn measure_matrix(measure: Measure, basis: Basis, pivot: Vec3) -> Mat4 {
 #[derive(Clone, Debug)]
 pub struct VertexTarget {
     pub node: NodeId,
-    /// Mesh-local positions, keyed by vertex index.
+    /// Mesh-local positions, keyed by vertex index: the selection itself.
     pub positions: Vec<(u32, Vec3)>,
+    /// Vertices nearby in the node that follow the drag by a fraction of its
+    /// displacement (proportional editing), keyed by index with that weight.
+    pub soft: Vec<(u32, Vec3, f32)>,
+}
+
+/// A smooth, monotone falloff for soft selection: 1 right on the selection and
+/// 0 at `radius` (and beyond), with a flat start and end so the seam between
+/// what follows and what stays put is not a crease.
+pub fn soft_weight(distance: f32, radius: f32) -> f32 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let t = (1.0 - distance / radius).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The vertices that should follow a drag with a weight below 1: every vertex
+/// of `mesh` within `radius` (world units) of the nearest selected vertex,
+/// excluding the selected ones themselves. Positions come back mesh-local, as
+/// the drag needs them, while the distance is measured in world space so the
+/// radius means the same thing whatever the node's transform.
+pub fn soft_targets(
+    mesh: &Mesh,
+    world: Mat4,
+    selected: &[(u32, Vec3)],
+    radius: f32,
+) -> Vec<(u32, Vec3, f32)> {
+    if selected.is_empty() || radius <= 0.0 {
+        return Vec::new();
+    }
+    let centres: Vec<Vec3> = selected.iter().map(|(_, p)| world.transform_point3(*p)).collect();
+    let mut out = Vec::new();
+    for (index, position) in mesh.positions.iter().enumerate() {
+        if selected.iter().any(|(vi, _)| *vi == index as u32) {
+            continue;
+        }
+        let world_position = world.transform_point3(*position);
+        let distance = centres
+            .iter()
+            .map(|c| (*c - world_position).length())
+            .fold(f32::INFINITY, f32::min);
+        let weight = soft_weight(distance, radius);
+        if weight > 0.0 {
+            out.push((index as u32, *position, weight));
+        }
+    }
+    out
 }
 
 /// What a drag moves.
@@ -902,7 +950,12 @@ impl Targets {
                 Vec::new(),
                 targets
                     .iter()
-                    .flat_map(|t| t.positions.iter().map(|(vi, _)| (t.node, *vi)))
+                    .flat_map(|t| {
+                        t.positions
+                            .iter()
+                            .map(|(vi, _)| (t.node, *vi))
+                            .chain(t.soft.iter().map(|(vi, _, _)| (t.node, *vi)))
+                    })
                     .collect(),
             ),
         }
@@ -1013,6 +1066,14 @@ impl Gizmo {
                     for (vi, start) in &target.positions {
                         if let Some(p) = mesh.positions.get_mut(*vi as usize) {
                             *p = local.transform_point3(*start);
+                        }
+                    }
+                    // Soft vertices take their share of the same displacement,
+                    // so a rotation or a scale fades out with the weight too.
+                    for (vi, start, weight) in &target.soft {
+                        if let Some(p) = mesh.positions.get_mut(*vi as usize) {
+                            let moved = local.transform_point3(*start);
+                            *p = *start + (moved - *start) * weight.clamp(0.0, 1.0);
                         }
                     }
                 }
@@ -1505,6 +1566,68 @@ mod tests {
     }
 
     #[test]
+    fn soft_weight_fades_smoothly_to_zero_at_the_radius() {
+        assert_eq!(soft_weight(0.0, 2.0), 1.0);
+        assert!((soft_weight(1.0, 2.0) - 0.5).abs() < 1e-6);
+        assert_eq!(soft_weight(2.0, 2.0), 0.0);
+        assert_eq!(soft_weight(3.0, 2.0), 0.0);
+        assert_eq!(soft_weight(0.0, 0.0), 0.0, "no radius, no falloff");
+        let mut last = 1.0;
+        for step in 0..=10 {
+            let w = soft_weight(step as f32 * 0.2, 2.0);
+            assert!(w <= last + 1e-6, "it never rises again: {w} after {last}");
+            last = w;
+        }
+    }
+
+    #[test]
+    fn soft_targets_pick_the_vertices_inside_the_radius() {
+        let mut mesh = Mesh::new();
+        for x in 0..4 {
+            mesh.add_vertex(Vec3::new(x as f32, 0.0, 0.0));
+        }
+        let soft = soft_targets(&mesh, Mat4::IDENTITY, &[(0, Vec3::ZERO)], 2.0);
+        assert_eq!(soft.len(), 1, "only the vertex inside the radius: {soft:?}");
+        assert_eq!(soft[0].0, 1);
+        assert!((soft[0].2 - 0.5).abs() < 1e-6);
+        assert!(soft_targets(&mesh, Mat4::IDENTITY, &[(0, Vec3::ZERO)], 0.0).is_empty());
+        assert!(soft_targets(&mesh, Mat4::IDENTITY, &[], 2.0).is_empty());
+    }
+
+    #[test]
+    fn soft_vertices_follow_part_of_the_drag() {
+        let (mut scene, id) = square_scene();
+        let anchor = Anchor::new(
+            TransformMode::Move, Handle::Axis(Axis::X), Vec3::ZERO, Basis::WORLD, drag_ray(0.0), VIEW,
+        )
+        .unwrap();
+        let mut gizmo = Gizmo::default();
+        gizmo.begin(Drag {
+            mode: TransformMode::Move,
+            handle: Handle::Axis(Axis::X),
+            anchor,
+            targets: Targets::Vertices(vec![VertexTarget {
+                node: id,
+                positions: vec![(0, Vec3::ZERO)],
+                soft: vec![(3, Vec3::new(0.0, 1.0, 0.0), 0.5)],
+            }]),
+        });
+        assert!(gizmo_apply(&gizmo, &mut scene, drag_ray(2.0)));
+
+        let mesh = scene.get(id).unwrap().mesh().unwrap();
+        assert!((mesh.positions[0] - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+        assert!(
+            (mesh.positions[3] - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5,
+            "half the displacement: {:?}",
+            mesh.positions[3]
+        );
+        assert!((mesh.positions[1] - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6, "untouched");
+        // Soft vertices are carried by the drag, so snapping must ignore them.
+        let (_, moving) = gizmo.drag.as_ref().unwrap().targets.moving();
+        assert_eq!(moving, vec![(id, 0), (id, 3)]);
+    }
+
+    #[test]
     fn measure_matrix_moves_scales_and_spins_about_the_pivot() {
         let pivot = Vec3::new(1.0, 0.0, 0.0);
         let p = Vec3::new(2.0, 0.0, 0.0);
@@ -1548,7 +1671,7 @@ mod tests {
             mode: TransformMode::Move,
             handle: Handle::Axis(Axis::X),
             anchor,
-            targets: Targets::Vertices(vec![VertexTarget { node, positions }]),
+            targets: Targets::Vertices(vec![VertexTarget { node, positions, soft: Vec::new() }]),
         });
         (gizmo, Vec3::ZERO)
     }
@@ -1635,6 +1758,7 @@ mod tests {
             targets: Targets::Vertices(vec![VertexTarget {
                 node: id,
                 positions: vec![(2, Vec3::new(1.0, 1.0, 0.0)), (3, Vec3::new(0.0, 1.0, 0.0))],
+                soft: Vec::new(),
             }]),
         });
         assert!(gizmo_apply(
@@ -1672,6 +1796,7 @@ mod tests {
         let vertices = Targets::Vertices(vec![VertexTarget {
             node: id,
             positions: vec![(0, Vec3::ZERO), (2, Vec3::ONE)],
+            soft: Vec::new(),
         }]);
         let (moving_nodes, moving_vertices) = vertices.moving();
         assert!(moving_nodes.is_empty());
