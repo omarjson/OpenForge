@@ -126,6 +126,72 @@ impl<T> Track<T> {
     pub fn clear(&mut self) {
         self.keys.clear();
     }
+
+    /// Move every key by `delta` seconds, returning how many keys moved.
+    ///
+    /// A whole-track offset keeps the keys ordered, so no re-sort is needed.
+    /// Nothing moves for an empty track, a zero delta, a non-finite delta, or
+    /// a delta that would make a time non-finite (a value that would poison
+    /// every later sample) — the track is left exactly as it was. A negative
+    /// delta may put keys before zero; the track does not police its time
+    /// range, and [`Track::sample`] clamps as it always does.
+    pub fn shift(&mut self, delta: f64) -> usize {
+        if !delta.is_finite() || delta == 0.0 || self.keys.is_empty() {
+            return 0;
+        }
+        if !self.keys.iter().all(|key| (key.time + delta).is_finite()) {
+            return 0;
+        }
+        for key in &mut self.keys {
+            key.time += delta;
+        }
+        self.keys.len()
+    }
+
+    /// Scale every key's time by `factor` — a stretch about time zero — and
+    /// return how many keys remain at a moved time.
+    ///
+    /// The factor must be finite and positive: zero would collapse the whole
+    /// track onto one instant and a negative factor would reverse the
+    /// segments' direction (their [`Interp`] modes describe a forward blend),
+    /// so both are refused and change nothing. A factor of one is a no-op.
+    /// Rounding can put two keys on the same time; the earlier one is kept, so
+    /// a track never holds two keys at one instant.
+    pub fn scale_time(&mut self, factor: f64) -> usize {
+        if !factor.is_finite() || factor <= 0.0 || factor == 1.0 || self.keys.is_empty() {
+            return 0;
+        }
+        if !self.keys.iter().all(|key| (key.time * factor).is_finite()) {
+            return 0;
+        }
+        for key in &mut self.keys {
+            key.time *= factor;
+        }
+        self.keys.dedup_by(|a, b| a.time == b.time);
+        self.keys.len()
+    }
+
+    /// Cut the track to the `[start, end]` range: keys outside it are removed
+    /// and the survivors slide so `start` becomes time zero.
+    ///
+    /// Returns the number of keys removed. Keys exactly on a boundary are
+    /// kept. Nothing happens for a non-finite range, or for `start >= end` —
+    /// a crop has to leave a positive span to be meaningful — and an empty
+    /// track has nothing to remove; the caller can tell the last case apart by
+    /// the empty track it already knew about.
+    pub fn crop(&mut self, start: f64, end: f64) -> usize {
+        if !start.is_finite() || !end.is_finite() || start >= end {
+            return 0;
+        }
+        let before = self.keys.len();
+        self.keys.retain(|key| key.time >= start && key.time <= end);
+        if start != 0.0 {
+            for key in &mut self.keys {
+                key.time -= start;
+            }
+        }
+        before - self.keys.len()
+    }
 }
 
 impl<T: Interpolatable> Track<T> {
@@ -469,5 +535,42 @@ mod tests {
         assert_eq!(track, before);
         assert_eq!(track.index_at(0.0), Some(0));
         assert_eq!(track.index_at(0.5), None);
+    }
+
+    #[test]
+    fn shift_stretch_and_crop_move_a_track_through_time() {
+        let mut track: Track<f32> = Track::new();
+        track.add_key(0.0, 0.0, Interp::Linear);
+        track.add_key(1.0, 10.0, Interp::Linear);
+        track.add_key(2.0, 20.0, Interp::Linear);
+        let times = |t: &Track<f32>| t.keys().iter().map(|k| k.time).collect::<Vec<_>>();
+
+        // Shift: every key moves together, values and order untouched, so the
+        // segments simply re-blend around the new times.
+        assert_eq!(track.shift(1.5), 3);
+        assert_eq!(times(&track), vec![1.5, 2.5, 3.5]);
+        assert_eq!(track.sample(2.0), Some(5.0));
+        assert_eq!(track.shift(0.0), 0);
+        assert_eq!(track.shift(f64::NAN), 0);
+        assert_eq!(times(&track), vec![1.5, 2.5, 3.5], "a refusal changes nothing");
+
+        // Stretch scales every time about zero; the blend stretches with it.
+        assert_eq!(track.scale_time(2.0), 3);
+        assert_eq!(times(&track), vec![3.0, 5.0, 7.0]);
+        assert_eq!(track.sample(4.0), Some(5.0));
+        for bad in [0.0, -1.0, f64::INFINITY] {
+            assert_eq!(track.scale_time(bad), 0);
+        }
+        assert_eq!(times(&track), vec![3.0, 5.0, 7.0], "a refusal changes nothing");
+
+        // Crop keeps only the keys on the range, values intact, and slides the
+        // start to zero; a range with no length, or a non-finite one, is
+        // refused.
+        assert_eq!(track.crop(4.0, 7.0), 1);
+        assert_eq!(times(&track), vec![1.0, 3.0]);
+        assert_eq!(track.keys()[0].value, 10.0, "the value rode along");
+        assert_eq!(track.crop(2.0, 2.0), 0);
+        assert_eq!(track.crop(f64::NAN, 3.0), 0);
+        assert_eq!(times(&track), vec![1.0, 3.0], "a refusal changes nothing");
     }
 }

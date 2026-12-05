@@ -151,6 +151,41 @@ impl TransformTrack {
         removed
     }
 
+    /// Move every key of every sub-track by `delta` seconds, returning how
+    /// many sub-tracks held keys that moved — the whole-track counterpart of
+    /// [`TransformTrack::retime_keys`].
+    pub fn shift(&mut self, delta: f64) -> usize {
+        [
+            self.position.shift(delta),
+            self.rotation.shift(delta),
+            self.scale.shift(delta),
+        ]
+        .iter()
+        .filter(|moved| **moved > 0)
+        .count()
+    }
+
+    /// Scale every sub-track's key times by `factor`, returning how many
+    /// sub-tracks held keys that moved.
+    pub fn scale_time(&mut self, factor: f64) -> usize {
+        [
+            self.position.scale_time(factor),
+            self.rotation.scale_time(factor),
+            self.scale.scale_time(factor),
+        ]
+        .iter()
+        .filter(|moved| **moved > 0)
+        .count()
+    }
+
+    /// Cut every sub-track to the `[start, end]` range, returning how many
+    /// keys were removed across the three of them.
+    pub fn crop(&mut self, start: f64, end: f64) -> usize {
+        self.position.crop(start, end)
+            + self.rotation.crop(start, end)
+            + self.scale.crop(start, end)
+    }
+
     /// Sample the combined transform at `time`.
     ///
     /// Returns `None` only when every sub-track is empty. Empty sub-tracks
@@ -233,6 +268,36 @@ impl Clip {
         } else {
             None
         }
+    }
+
+    /// Move every key in the clip by `delta` seconds — the clip-level slide
+    /// the timeline's Shift applies. Returns how many component sub-tracks
+    /// held keys that moved.
+    pub fn shift(&mut self, delta: f64) -> usize {
+        self.tracks.iter_mut().map(|track| track.shift(delta)).sum()
+    }
+
+    /// Scale every key time in the clip by `factor` — the whole clip slowed
+    /// down or sped up, about time zero. Returns how many component
+    /// sub-tracks held keys that moved.
+    pub fn scale_time(&mut self, factor: f64) -> usize {
+        self.tracks
+            .iter_mut()
+            .map(|track| track.scale_time(factor))
+            .sum()
+    }
+
+    /// Cut every track to the `[start, end]` range: keys outside it go and the
+    /// survivors slide so `start` becomes time zero, which makes the clip
+    /// start where the cut did. Returns how many keys were removed.
+    ///
+    /// A track left without keys keeps its target: the clip still names it, so
+    /// keying that node again picks the same track up.
+    pub fn crop(&mut self, start: f64, end: f64) -> usize {
+        self.tracks
+            .iter_mut()
+            .map(|track| track.crop(start, end))
+            .sum()
     }
 
     /// Sample every track that targets a node at `time`.
@@ -517,5 +582,43 @@ mod tests {
         assert_eq!(track.remove_keys_at(2.0), 3);
         assert_eq!(track.key_times(), vec![0.0]);
         assert_eq!(track.remove_keys_at(2.0), 0, "already gone");
+    }
+
+    #[test]
+    fn a_clip_slides_stretches_and_crops_as_a_whole() {
+        let mut clip = Clip::new("walk");
+        let mut first = TransformTrack::targeting(node(1));
+        first.add_position_key(0.0, Vec3::ZERO, Interp::Linear);
+        first.add_position_key(2.0, Vec3::X, Interp::Linear);
+        first.add_rotation_key(1.0, Quat::IDENTITY, Interp::Linear);
+        clip.add_track(first);
+        let mut second = TransformTrack::targeting(node(2));
+        second.add_scale_key(0.5, Vec3::ONE, Interp::Linear);
+        clip.add_track(second);
+
+        // Shift: every track and every component moves, so the sampled poses
+        // follow and the clip is still as long as its keys span.
+        assert_eq!(clip.shift(0.5), 3);
+        assert_eq!(clip.duration(), 2.5);
+        assert!((clip.sample_all(1.0)[0].1.translation - Vec3::X * 0.25).length() < 1e-6);
+
+        // Stretch: times scale about zero (0.5 → 1.0, 2.5 → 5.0), doubling
+        // the clip; the blend lands where the scaled times say.
+        assert_eq!(clip.scale_time(2.0), 3);
+        assert_eq!(clip.duration(), 5.0);
+        assert!((clip.sample_all(3.0)[0].1.translation - Vec3::X * 0.5).length() < 1e-6);
+
+        // Crop: keys outside the range go and the survivors slide so the cut's
+        // start is zero.
+        assert_eq!(clip.crop(1.0, 4.0), 1, "the position key at 5.0 s went");
+        assert_eq!(clip.duration(), 2.0, "the rotation key at 3.0 s slid to 2.0");
+        assert_eq!(clip.sample_all(0.0)[0].1.translation, Vec3::ZERO);
+
+        // A range with no length is refused; a cut past every key removes
+        // them all but leaves the tracks (and so the clip's node bindings).
+        assert_eq!(clip.crop(2.0, 2.0), 0);
+        assert_eq!(clip.crop(1.5, 4.0), 2);
+        assert_eq!(clip.tracks().len(), 2);
+        assert_eq!(clip.duration(), 0.5, "the rotation key at 2.0 s survived");
     }
 }

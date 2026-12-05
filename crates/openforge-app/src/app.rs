@@ -327,6 +327,10 @@ pub struct OpenForgeApp {
     /// While a key is being dragged, its time as started and the live spot it
     /// would land on — the release commits them as one edit.
     key_drag: Option<(f64, f64)>,
+    /// The clip-time tools' fields: how far the timeline's Shift moves the
+    /// clip, and the factor its Stretch scales every key time by.
+    clip_shift: f32,
+    clip_stretch: f32,
     /// Whether the viewport was interacted with this frame (drives repaint).
     dirty: bool,
     show_outliner: bool,
@@ -505,6 +509,8 @@ impl OpenForgeApp {
             anim_open: false,
             key_selected: None,
             key_drag: None,
+            clip_shift: 0.0,
+            clip_stretch: 1.0,
             dirty: true,
             show_outliner: true,
             show_properties: true,
@@ -6710,6 +6716,103 @@ impl OpenForgeApp {
         self.status = format!("Deleted the key at {time:.2} s ({removed} component(s)).");
     }
 
+    /// Slide the selected clip's whole key set by `delta` seconds, posing the
+    /// scene at the playhead again. One undo step; a clip with no keys or a
+    /// shift of nothing is refused by name and leaves the stack alone.
+    fn shift_clip(&mut self, delta: f64) {
+        let Some(name) = self.anim.current_clip_name().map(str::to_string) else {
+            self.status = "No clip to shift.".into();
+            return;
+        };
+        if delta == 0.0 {
+            self.status = "A shift of 0 s changes nothing.".into();
+            return;
+        }
+        let mut moved = 0usize;
+        self.with_edit("Shift Clip", |app| {
+            if let Some(clip) = app.anim.library_mut().clip_mut(&name) {
+                moved = clip.shift(delta);
+            }
+            if moved > 0 {
+                app.pose_current();
+            }
+        });
+        if moved == 0 {
+            self.status = "The clip has no keys to shift.".into();
+            return;
+        }
+        self.status = format!("Clip shifted {delta:+.2} s ({moved} component(s)).");
+        self.key_selected = None;
+    }
+
+    /// Scale every key time of the selected clip by `factor` — a slow-down or
+    /// speed-up about time zero — and pose the scene again. One undo step; a
+    /// factor that would change nothing (or is not positive) is refused.
+    fn stretch_clip(&mut self, factor: f64) {
+        let Some(name) = self.anim.current_clip_name().map(str::to_string) else {
+            self.status = "No clip to stretch.".into();
+            return;
+        };
+        if !(factor.is_finite() && factor > 0.0) || factor == 1.0 {
+            self.status = "A stretch needs a positive factor other than 1.".into();
+            return;
+        }
+        let mut moved = 0usize;
+        let mut duration = 0.0f64;
+        self.with_edit("Stretch Clip", |app| {
+            if let Some(clip) = app.anim.library_mut().clip_mut(&name) {
+                moved = clip.scale_time(factor);
+                duration = clip.duration();
+            }
+            if moved > 0 {
+                app.anim.seek(app.anim.time.min(duration));
+                app.pose_current();
+            }
+        });
+        if moved == 0 {
+            self.status = "The clip has no keys to stretch.".into();
+            return;
+        }
+        self.status = format!(
+            "Clip stretched ×{factor:.2} — now {duration:.2} s ({moved} component(s))."
+        );
+        self.key_selected = None;
+    }
+
+    /// Cut the selected clip to `[start, end]`: keys outside the range go and
+    /// the survivors slide so the cut's start becomes time zero. One undo
+    /// step; a range with no length, or one that holds no keys, is refused.
+    fn crop_clip(&mut self, start: f64, end: f64) {
+        let Some(name) = self.anim.current_clip_name().map(str::to_string) else {
+            self.status = "No clip to trim.".into();
+            return;
+        };
+        if !(start.is_finite() && end.is_finite()) || start >= end {
+            self.status = "Trim needs a range with some length inside the clip.".into();
+            return;
+        }
+        let mut removed = 0usize;
+        let mut duration = 0.0f64;
+        self.with_edit("Trim Clip", |app| {
+            if let Some(clip) = app.anim.library_mut().clip_mut(&name) {
+                removed = clip.crop(start, end);
+                duration = clip.duration();
+            }
+            if removed > 0 {
+                app.anim.seek(0.0);
+                app.pose_current();
+            }
+        });
+        if removed == 0 {
+            self.status = "No keys inside that range.".into();
+            return;
+        }
+        self.key_selected = None;
+        self.status = format!(
+            "Trimmed {removed} key(s) — the clip is now {duration:.2} s from {start:.2} s."
+        );
+    }
+
     /// The timeline panel: the clip picker, the transport buttons, and the
     /// scrub slider with the selected clip's key times under it.
     fn handle_timeline(&mut self, ctx: &egui::Context) {
@@ -6779,6 +6882,58 @@ impl OpenForgeApp {
                 }
                 ui.separator();
                 ui.label(self.transport_readout());
+            });
+
+            // Clip-time tools: a whole-clip slide, a stretch about zero, and
+            // trims at the playhead — each one undoable.
+            ui.horizontal(|ui| {
+                ui.label("Clip time:");
+                ui.add(
+                    egui::DragValue::new(&mut self.clip_shift)
+                        .speed(0.05)
+                        .suffix(" s"),
+                )
+                .on_hover_text("Seconds to move the whole clip by");
+                if ui
+                    .button("Shift")
+                    .on_hover_text("Move every key of the clip by that many seconds")
+                    .clicked()
+                {
+                    self.shift_clip(f64::from(self.clip_shift));
+                }
+                ui.separator();
+                ui.add(
+                    egui::DragValue::new(&mut self.clip_stretch)
+                        .speed(0.05)
+                        .range(0.1..=10.0)
+                        .suffix(" ×"),
+                )
+                .on_hover_text("Factor to scale every key time by, about zero");
+                if ui
+                    .button("Stretch")
+                    .on_hover_text("Scale the clip's key times by that factor")
+                    .clicked()
+                {
+                    self.stretch_clip(f64::from(self.clip_stretch));
+                }
+                ui.separator();
+                if ui
+                    .button("Trim Start")
+                    .on_hover_text("Cut everything before the playhead and start the clip there")
+                    .clicked()
+                {
+                    let start = self.anim.time;
+                    let end = self.anim.duration();
+                    self.crop_clip(start, end);
+                }
+                if ui
+                    .button("Trim End")
+                    .on_hover_text("Cut everything after the playhead")
+                    .clicked()
+                {
+                    let end = self.anim.time;
+                    self.crop_clip(0.0, end);
+                }
             });
 
             let duration = self.anim.duration() as f32;
@@ -11885,6 +12040,85 @@ mod tests {
         app.key_selected = Some(0.0);
         assert_eq!(app.selected_key_interp(), Some(Interp::Linear));
         assert_eq!(track(&app).rotation.sample(0.25).unwrap(), linear);
+    }
+
+    #[test]
+    fn a_clip_slides_stretches_and_trims_from_the_timeline() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Cube", primitive_box(1.0));
+        app.selection.select_node(id);
+        app.add_spin_clip();
+        app.key_transform();
+
+        let times = |app: &OpenForgeApp| -> Vec<f64> {
+            app.anim
+                .current_clip()
+                .expect("a clip")
+                .tracks()
+                .iter()
+                .find(|t| t.target == Some(id))
+                .expect("the node's track")
+                .rotation
+                .keys()
+                .iter()
+                .map(|k| k.time)
+                .collect()
+        };
+
+        // A shift of nothing and a stretch of one are refused before they
+        // touch the stack.
+        let depth = app.undo.len();
+        app.shift_clip(0.0);
+        assert_eq!(app.status, "A shift of 0 s changes nothing.");
+        app.stretch_clip(1.0);
+        assert_eq!(app.status, "A stretch needs a positive factor other than 1.");
+        assert_eq!(app.undo.len(), depth);
+
+        // Shift: the spin's five rotation keys and the keyed position and
+        // scale move together, and one undo slides them back.
+        app.shift_clip(0.5);
+        assert_eq!(app.status, "Clip shifted +0.50 s (3 component(s)).");
+        assert_eq!(times(&app), vec![0.5, 1.0, 1.5, 2.0, 2.5]);
+        app.undo_edit();
+        app.selection.select_node(id);
+        assert_eq!(times(&app), vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+
+        // Stretch doubles every time, so the clip is twice as long.
+        app.stretch_clip(2.0);
+        assert_eq!(
+            app.status,
+            "Clip stretched ×2.00 — now 4.00 s (3 component(s))."
+        );
+        assert_eq!(times(&app), vec![0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(app.anim.duration(), 4.0);
+
+        // Trim End at the playhead cuts the keys after it and rewinds.
+        app.scrub_to(3.0);
+        let head = app.anim.time;
+        app.crop_clip(0.0, head);
+        assert_eq!(
+            app.status,
+            "Trimmed 1 key(s) — the clip is now 3.00 s from 0.00 s."
+        );
+        assert_eq!(times(&app), vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(app.anim.time, 0.0, "a trim rewinds to the new start");
+
+        // Trim Start cuts everything before the playhead and slides the rest
+        // back to zero; a range with no length is refused by name.
+        app.scrub_to(1.0);
+        let head = app.anim.time;
+        let end = app.anim.duration();
+        app.crop_clip(head, end);
+        assert_eq!(
+            app.status,
+            "Trimmed 3 key(s) — the clip is now 2.00 s from 1.00 s."
+        );
+        assert_eq!(times(&app), vec![0.0, 1.0, 2.0]);
+        let depth = app.undo.len();
+        app.crop_clip(2.0, 2.0);
+        assert_eq!(app.status, "Trim needs a range with some length inside the clip.");
+        assert_eq!(app.undo.len(), depth);
     }
 
     #[test]

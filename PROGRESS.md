@@ -12,7 +12,7 @@ ENGINE
   Boolean CSG                                          ████████████████░░░░  82%
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
   Materials & textures                                 ███████████████░░░░░  78%
-  Animation (tracks, clips, playback, key editing)     ████████████████░░░░  80%
+  Animation (tracks, clips, playback, key editing)     ████████████████░░░░  83%
   Rigging & skinning                                   ███████████████░░░░░  79%
   UV math (project, unwrap, pack, edits)               ██████████████████░░  94%
 
@@ -25,10 +25,10 @@ APPLICATION SURFACE
   Plugin / service host                                ████████████░░░░░░░░  64%
   Game tooling (LOD, dummies/TXD, vehicles)            ████████░░░░░░░░░░░░  40%
 
-  OVERALL (unweighted mean of 16 areas)                ███████████████░░░░░  79%
+  OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  80%
 
-Measured from the repo: 13 crates · 821 test fns · 49,390 lines of Rust
-Exact mean of the curated area scores: 79.8% (sum 1278 over 16 areas)
+Measured from the repo: 13 crates · 824 test fns · 49,830 lines of Rust
+Exact mean of the curated area scores: 80.0% (sum 1281 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 
