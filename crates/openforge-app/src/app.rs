@@ -33,6 +33,7 @@ use openforge_materials::{
 use openforge_plugin::{builtin_plugins, PluginHost};
 use openforge_project::{Project, ProjectRig};
 use openforge_render::{FaceShading, FrameStats, NodeMaterials, PickElement, TextureLayer};
+use openforge_rig::ik::{solve_ccd, IkSettings};
 use openforge_rig::{skin_positions, Bone, LocalTransform, Quat, Skeleton, SkinWeights};
 use openforge_uv::UvOps;
 use std::collections::BTreeSet;
@@ -367,6 +368,8 @@ pub struct OpenForgeApp {
     rig_node: Option<NodeId>,
     rig_bone: usize,
     rig_angle: f32,
+    /// Where the IK solve swings the active bone's chain to.
+    ik_target: Vec3,
     rig_bones: usize,
     /// How much influence the Blend tool moves onto the active bone, and how
     /// many passes Smooth runs.
@@ -543,6 +546,7 @@ impl OpenForgeApp {
             brush_before: None,
             rig_bone: 0,
             rig_angle: 0.0,
+            ik_target: Vec3::new(1.0, 1.0, 0.0),
             rig_bones: 4,
             rig_weight: 0.5,
             rig_smooth_passes: 2,
@@ -1192,31 +1196,78 @@ impl OpenForgeApp {
     /// Pose the selected bone and re-skin the mesh from its bind pose. This is
     /// a live preview driven by the angle slider, so it does not push undo.
     fn rig_apply_pose(&mut self) {
-        let Some(node) = self.rig_node else { return };
         let Some(bone_count) = self.rig_skeleton.as_ref().map(|s| s.len()) else { return };
         if bone_count == 0 {
             return;
         }
         let bone = self.rig_bone.min(bone_count - 1);
         let angle = self.rig_angle;
-        let newpos = {
-            let sk = self.rig_skeleton.as_mut().unwrap();
+        if let Some(sk) = self.rig_skeleton.as_mut() {
             let _ = sk.set_pose_rotation(bone, Quat::from_rotation_x(angle));
-            let matrices = sk.skinning_matrices();
-            let w = self.rig_weights.as_ref().unwrap();
-            skin_positions(&self.rig_bind, &matrices, w).ok()
-        };
-        if let Some(newpos) = newpos {
-            if let Ok(n) = self.scene.get_mut(node) {
-                if let Some(mesh) = n.mesh_mut() {
-                    if mesh.positions.len() == newpos.len() {
-                        mesh.positions = newpos;
-                        mesh.compute_flat_normals();
-                        self.dirty = true;
-                    }
+        }
+        self.rig_reskin();
+    }
+
+    /// Deform the rigged mesh from the skeleton's current pose and the bound
+    /// weights. The caller decides about undo (the angle slider is a live
+    /// preview; an IK solve is one edit).
+    fn rig_reskin(&mut self) {
+        let Some(node) = self.rig_node else { return };
+        let Some(skeleton) = self.rig_skeleton.as_ref() else { return };
+        let Some(weights) = self.rig_weights.as_ref() else { return };
+        let matrices = skeleton.skinning_matrices();
+        let Ok(newpos) = skin_positions(&self.rig_bind, &matrices, weights) else { return };
+        if let Ok(n) = self.scene.get_mut(node) {
+            if let Some(mesh) = n.mesh_mut() {
+                if mesh.positions.len() == newpos.len() {
+                    mesh.positions = newpos;
+                    mesh.compute_flat_normals();
+                    self.dirty = true;
                 }
             }
         }
+    }
+
+    /// Solve the chain from the rig's root down to the active bone so its tip
+    /// reaches the IK target, then re-skin. One undo entry.
+    fn rig_solve_ik(&mut self) {
+        let Some(bone_count) = self.rig_skeleton.as_ref().map(|s| s.len()) else {
+            self.status = "Build a rig first.".into();
+            return;
+        };
+        if bone_count == 0 {
+            self.status = "The rig has no bones.".into();
+            return;
+        }
+        let tip = self.rig_bone.min(bone_count - 1);
+        let chain: Vec<usize> = (0..=tip).collect();
+        let target = self.ik_target;
+        let mut solution = None;
+        let mut failure = None;
+        self.with_edit("Pose IK", |app| {
+            let result = match app.rig_skeleton.as_mut() {
+                Some(skeleton) => solve_ccd(skeleton, &chain, target, IkSettings::default()),
+                None => return,
+            };
+            match result {
+                Ok(ok) => {
+                    solution = Some(ok);
+                    app.rig_reskin();
+                }
+                Err(err) => failure = Some(err),
+            }
+        });
+        if let Some(err) = failure {
+            self.status = format!("IK failed: {err}");
+            return;
+        }
+        let Some(solution) = solution else { return };
+        self.status = format!(
+            "IK: tip {:.3} from the target after {} pass(es){}.",
+            solution.error,
+            solution.iterations,
+            if solution.reached { " (reached)" } else { " (out of reach)" }
+        );
     }
 
     /// Return the rig (and its mesh) to the rest pose.
@@ -4787,6 +4838,38 @@ impl OpenForgeApp {
                     }
                 }
             });
+            // IK: swing the chain above the active bone to a point.
+            if self.rig_skeleton.is_some() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("IK to:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.ik_target.x)
+                            .speed(0.05)
+                            .prefix("x "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.ik_target.y)
+                            .speed(0.05)
+                            .prefix("y "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.ik_target.z)
+                            .speed(0.05)
+                            .prefix("z "),
+                    );
+                    if ui
+                        .button("Solve")
+                        .on_hover_text(
+                            "Turn the chain from the root to the active bone so its tip \
+                             reaches this point (rotations only, so the bones keep their length)",
+                        )
+                        .clicked()
+                    {
+                        self.rig_solve_ik();
+                    }
+                });
+            }
             // Fifth row: skin weights, over the vertex selection.
             if self.rig_skeleton.is_some() {
                 ui.separator();
@@ -10351,6 +10434,86 @@ mod tests {
     }
 
     /// The stroked segments of one colour a frame painted, with their widths.
+    #[test]
+    fn the_ik_command_swings_the_chain_to_its_target_as_one_edit() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let mut mesh = Mesh::new();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            mesh.add_vertex(Vec3::new(x, y, 0.0));
+        }
+        mesh.add_face(&[0, 1, 2, 3]);
+        let id = app.scene.create_mesh("Tall", mesh);
+        app.selection.select_node(id);
+        app.rig_bones = 3;
+        app.rig_create();
+        assert!(app.rig_skeleton.is_some(), "{}", app.status);
+
+        // Aim the chain's tip a little to the side of where it stands.
+        app.rig_bone = 2;
+        let rest_tip = app
+            .rig_skeleton
+            .as_ref()
+            .unwrap()
+            .world_matrix(2)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        // Inside the chain's reach (the root sits at the mesh's base, and the
+        // two links together span one unit), so the solve must land on it.
+        app.ik_target = Vec3::new(0.5, 0.8, 0.0);
+        app.rig_solve_ik();
+        assert!(app.status.starts_with("IK: "), "{}", app.status);
+        assert!(app.status.ends_with("(reached)."), "{}", app.status);
+        let posed_tip = app
+            .rig_skeleton
+            .as_ref()
+            .unwrap()
+            .world_matrix(2)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!(
+            posed_tip.distance(app.ik_target) < 0.02,
+            "tip {posed_tip:?} vs {:?}",
+            app.ik_target
+        );
+        assert!(app.undo.can_undo(), "an IK solve is one undo step");
+
+        // The skinned mesh followed the pose, and undo puts both back: the
+        // tip to where it stood and the vertices to their bind positions.
+        let moved = app
+            .scene
+            .get(id)
+            .unwrap()
+            .mesh()
+            .unwrap()
+            .positions
+            .iter()
+            .zip(&app.rig_bind)
+            .any(|(now, bind)| now.distance(*bind) > 1e-4);
+        assert!(moved, "the skinned mesh followed the pose");
+        app.undo_edit();
+        app.selection.select_node(id);
+        let restored = app
+            .rig_skeleton
+            .as_ref()
+            .unwrap()
+            .world_matrix(2)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!(restored.distance(rest_tip) < 1e-4, "one step back to rest");
+        let back_home = app
+            .scene
+            .get(id)
+            .unwrap()
+            .mesh()
+            .unwrap()
+            .positions
+            .iter()
+            .zip(&app.rig_bind)
+            .all(|(now, bind)| now.distance(*bind) < 1e-4);
+        assert!(back_home, "the mesh came back with the undo");
+    }
+
     #[test]
     fn the_rig_overlay_draws_a_joint_per_bone_and_a_segment_per_link() {
         let ctx = egui::Context::default();

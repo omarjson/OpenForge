@@ -13,16 +13,21 @@
 //! 3. Assign per-vertex influences with [`SkinWeights`] (normalized, top-N
 //!    clamped, validated), then deform positions with [`skin_positions`] or a
 //!    whole [`openforge_core::mesh::Mesh`] with [`skin_mesh`].
+//! 4. Reach for a point instead of typing angles: [`ik::solve_ccd`] turns a
+//!    chain's joints (rotations only, so links keep their length) until its
+//!    tip meets a target, reporting the passes and the remaining error.
 //!
 //! Everything fallible returns a [`RigError`] instead of panicking.
 
 pub mod bone;
 pub mod error;
+pub mod ik;
 pub mod skeleton;
 pub mod skin;
 
 pub use bone::{Bone, LocalTransform};
 pub use error::RigError;
+pub use ik::{solve_ccd, IkSettings, IkSolution};
 pub use skeleton::Skeleton;
 pub use skin::{skin_mesh, skin_positions, Influence, SkinWeights, DEFAULT_MAX_INFLUENCES};
 

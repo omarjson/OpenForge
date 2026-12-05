@@ -19,4 +19,6 @@ pub enum RigError {
     IndexOutOfBounds(usize),
     #[error("mesh has {positions} vertices but weight data covers {weights}")]
     MismatchedVertexCounts { positions: usize, weights: usize },
+    #[error("IK target {0:?} is not a finite point")]
+    InvalidTarget(glam::Vec3),
 }
