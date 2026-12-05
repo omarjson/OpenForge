@@ -44,14 +44,14 @@ Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII)|82|Engine
 Modeling ops (extrude, inset, bevel, mirror, weld, deformers)|80|Engine
 Boolean CSG|82|Engine
 Generators & algorithms (primitives, Catmull-Clark, noise, L-systems)|80|Engine
-Materials & textures|81|Engine
+Materials & textures|83|Engine
 Animation (tracks, clips, playback, key editing, curve view)|86|Engine
 Rigging & skinning|90|Engine
 UV math (project, unwrap, pack, edits)|94|Engine
 GPU viewport (depth, shading, grid, gizmo, multi-view)|95|UI
 Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking)|100|UI
 UV editor UI|81|UI
-Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory)|78|UI
+Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory)|79|UI
 Import/export UX|78|UI
 Plugin / service host|64|UI
 Game tooling (LOD, dummies/TXD, vehicles)|40|UI

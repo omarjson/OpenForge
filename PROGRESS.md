@@ -11,7 +11,7 @@ ENGINE
   Modeling ops (extrude, inset, bevel, mirror, weld, deformers) ████████████████░░░░  80%
   Boolean CSG                                          ████████████████░░░░  82%
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
-  Materials & textures                                 ████████████████░░░░  81%
+  Materials & textures                                 ████████████████░░░░  83%
   Animation (tracks, clips, playback, key editing, curve view) █████████████████░░░  86%
   Rigging & skinning                                   ██████████████████░░  90%
   UV math (project, unwrap, pack, edits)               ██████████████████░░  94%
@@ -20,15 +20,15 @@ APPLICATION SURFACE
   GPU viewport (depth, shading, grid, gizmo, multi-view) ███████████████████░  95%
   Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking) ████████████████████ 100%
   UV editor UI                                         ████████████████░░░░  81%
-  Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory) ███████████████░░░░░  78%
+  Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory) ███████████████░░░░░  79%
   Import/export UX                                     ███████████████░░░░░  78%
   Plugin / service host                                ████████████░░░░░░░░  64%
   Game tooling (LOD, dummies/TXD, vehicles)            ████████░░░░░░░░░░░░  40%
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  81%
 
-Measured from the repo: 13 crates · 859 test fns · 52,719 lines of Rust
-Exact mean of the curated area scores: 81.1% (sum 1299 over 16 areas)
+Measured from the repo: 13 crates · 862 test fns · 52,861 lines of Rust
+Exact mean of the curated area scores: 81.3% (sum 1302 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 

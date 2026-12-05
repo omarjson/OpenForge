@@ -38,6 +38,7 @@ use openforge_rig::{skin_positions, Bone, JointLimit, LocalTransform, Quat, Skel
 use openforge_uv::UvOps;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The material library a new scene starts with: the crate's default grey at
 /// slot 0 plus a few presets, so the materials panel is not empty on first run.
@@ -289,13 +290,22 @@ struct AppSnapshot {
     scene: Scene,
     clips: ClipLibrary,
     rig: Option<RigSnapshot>,
+    materials: Arc<MaterialLibrary>,
+    current_material: usize,
 }
 
 impl AppSnapshot {
-    /// Same content? The scene compares structurally; clips and the rig derive
-    /// equality.
+    /// Same content? The scene compares structurally; clips, the rig and the
+    /// material library derive equality. Two snapshots taken across an edit
+    /// that never touched the library share one allocation, so the texture
+    /// data is only compared when they genuinely differ.
     fn same(&self, other: &Self) -> bool {
-        self.scene.content_eq(&other.scene) && self.clips == other.clips && self.rig == other.rig
+        self.scene.content_eq(&other.scene)
+            && self.clips == other.clips
+            && self.rig == other.rig
+            && self.current_material == other.current_material
+            && (Arc::ptr_eq(&self.materials, &other.materials)
+                || self.materials == other.materials)
     }
 }
 
@@ -409,8 +419,10 @@ pub struct OpenForgeApp {
     marquee: Option<(egui::Pos2, egui::Pos2)>,
     /// How much edge overlay the viewport draws over the shading.
     wireframe: viewport::Wireframe,
-    /// The project's materials and textures.
-    materials: MaterialLibrary,
+    /// The project's materials and textures. Undo snapshots share this
+    /// allocation, so a texture is copied only when an edit changes the
+    /// library (see `materials_mut`).
+    materials: Arc<MaterialLibrary>,
     /// Bumped whenever the texture list changes, so both viewports know when
     /// their uploaded copies of it are stale.
     texture_epoch: u64,
@@ -562,7 +574,7 @@ impl OpenForgeApp {
             snap_marker: None,
             marquee: None,
             wireframe: viewport::Wireframe::default(),
-            materials: default_materials(),
+            materials: Arc::new(default_materials()),
             texture_epoch: 0,
             cpu_texture_epoch: 0,
             cpu_textures: Vec::new(),
@@ -662,7 +674,18 @@ impl OpenForgeApp {
             scene: self.scene.clone(),
             clips: self.anim.library().clone(),
             rig,
+            materials: self.materials.clone(),
+            current_material: self.current_material,
         }
+    }
+
+    /// The material library, writable.
+    ///
+    /// Undo snapshots hold the same `Arc`, so the first write after one copies
+    /// the library — which keeps a 4k texture from being duplicated into every
+    /// scene edit.
+    fn materials_mut(&mut self) -> &mut MaterialLibrary {
+        Arc::make_mut(&mut self.materials)
     }
 
     /// Push a scene-only edit: `before` is the scene captured where the
@@ -674,6 +697,8 @@ impl OpenForgeApp {
             scene: before,
             clips: after.clips.clone(),
             rig: after.rig.clone(),
+            materials: after.materials.clone(),
+            current_material: after.current_material,
         };
         self.undo.push(label, before, after);
         self.dirty = true;
@@ -1567,6 +1592,11 @@ impl OpenForgeApp {
             self.scene = snapshot.scene;
             *self.anim.library_mut() = snapshot.clips;
             self.restore_rig(snapshot.rig);
+            self.materials = snapshot.materials;
+            self.current_material = snapshot
+                .current_material
+                .min(self.materials.material_count().saturating_sub(1));
+            self.texture_epoch += 1;
             self.selection.clear();
             self.key_selected = None;
             self.key_drag = None;
@@ -1584,6 +1614,11 @@ impl OpenForgeApp {
             self.scene = snapshot.scene;
             *self.anim.library_mut() = snapshot.clips;
             self.restore_rig(snapshot.rig);
+            self.materials = snapshot.materials;
+            self.current_material = snapshot
+                .current_material
+                .min(self.materials.material_count().saturating_sub(1));
+            self.texture_epoch += 1;
             self.selection.clear();
             self.key_selected = None;
             self.key_drag = None;
@@ -1826,7 +1861,9 @@ impl OpenForgeApp {
             Ok(project) => {
                 let summary = project.summary().describe();
                 self.scene = project.scene;
-                self.materials = project.materials;
+                self.materials = Arc::new(project.materials);
+                self.texture_epoch += 1;
+                self.current_material = 0;
                 self.anim = Player::with_library(project.clips);
                 self.restore_rig(project.rig.map(|rig| RigSnapshot {
                     skeleton: rig.skeleton,
@@ -2259,7 +2296,7 @@ impl OpenForgeApp {
     /// Add a procedural checkerboard to the library and return its index.
     fn add_checker_texture(&mut self) -> usize {
         let name = format!("Checker {}", self.materials.texture_count() + 1);
-        let index = self.materials.add_texture(Texture::checkerboard(
+        let index = self.materials_mut().add_texture(Texture::checkerboard(
             name,
             256,
             32,
@@ -2273,7 +2310,7 @@ impl OpenForgeApp {
 
     /// Load a PNG or JPEG into the library, reporting the outcome.
     fn load_texture(&mut self, path: &std::path::Path) -> Option<usize> {
-        match self.materials.try_load_texture_from_file(path) {
+        match self.materials_mut().try_load_texture_from_file(path) {
             Ok(index) => {
                 self.texture_epoch += 1;
                 self.dirty = true;
@@ -2291,11 +2328,14 @@ impl OpenForgeApp {
     /// Point the material the panel is editing at a library texture.
     fn map_texture_to_current(&mut self, texture: usize) {
         let name = self.materials.textures.get(texture).map(|t| t.name.clone());
-        if let Some(material) = self.materials.materials.get_mut(self.current_material) {
+        let index = self.current_material;
+        if let Some(material) = self.materials_mut().materials.get_mut(index) {
             material.diffuse_map = Some(texture);
+            let material_name = material.name.clone();
             self.dirty = true;
+            self.modified = true;
             if let Some(name) = name {
-                self.status = format!("Mapped \"{name}\" onto \"{}\".", material.name);
+                self.status = format!("Mapped \"{name}\" onto \"{material_name}\".");
             }
         }
     }
@@ -2717,12 +2757,28 @@ impl OpenForgeApp {
         })
     }
 
+    /// Append a copy of the material the panel is editing and select it.
+    ///
+    /// One undo step: the library and the panel's selection come back
+    /// together.
+    fn duplicate_current_material(&mut self) -> usize {
+        let mut material = self.materials.resolve(self.current_material as u32).clone();
+        material.name = format!("{} copy", material.name);
+        let mut slot = self.current_material;
+        self.with_edit("New Material", |app| {
+            slot = app.materials_mut().add_material(material);
+            app.current_material = slot;
+        });
+        self.status = format!("Added material \"{}\".", self.materials.materials[slot].name);
+        slot
+    }
+
     /// Remove the library's last material, if nothing uses it.
     ///
     /// Only the last entry can be removed: deleting one in the middle would
-    /// renumber every slot above it and silently reassign geometry. Material
-    /// edits live outside the undo stack (which snapshots the scene), so a
-    /// delete that could dangle a slot is refused rather than half-undone.
+    /// renumber every slot above it and silently reassign geometry. The
+    /// library rides the undo snapshot, so a delete that could dangle a slot is
+    /// still refused, and an undoable one comes back with its selection.
     fn delete_current_material(&mut self) {
         let index = self.current_material;
         let last = self.materials.material_count().saturating_sub(1);
@@ -2734,10 +2790,12 @@ impl OpenForgeApp {
             self.status = "That material is assigned to a mesh.".into();
             return;
         }
-        let name = self.materials.materials.remove(index).name;
-        self.current_material = 0;
+        let name = self.materials.materials[index].name.clone();
+        self.with_edit("Delete Material", |app| {
+            app.materials_mut().materials.remove(index);
+            app.current_material = 0;
+        });
         self.status = format!("Removed material \"{name}\".");
-        self.dirty = true;
     }
 
     /// What a new gizmo drag should move: the vertices behind a sub-object
@@ -5841,10 +5899,7 @@ impl OpenForgeApp {
                 .on_hover_text("Duplicate the selected material")
                 .clicked()
             {
-                let mut material = self.materials.resolve(self.current_material as u32).clone();
-                material.name = format!("{} copy", material.name);
-                self.current_material = self.materials.add_material(material);
-                self.dirty = true;
+                self.duplicate_current_material();
             }
             let last = self.materials.material_count().saturating_sub(1);
             let removable = self.current_material == last
@@ -5861,18 +5916,20 @@ impl OpenForgeApp {
 
         let index = self.current_material;
         // Read the texture list (and upload any missing egui handles) before
-        // borrowing the material itself.
+        // touching the material itself. The panel edits a copy and writes it
+        // back at the end, so no borrow of the library is held across egui.
         let texture_names: Vec<String> =
             self.materials.textures.iter().map(|t| t.name.clone()).collect();
         let texture_ids = self.cpu_texture_ids(ui.ctx());
-        let Some(material) = self.materials.materials.get_mut(index) else { return };
+        let Some(original) = self.materials.materials.get(index).cloned() else {
+            return;
+        };
+        let mut material = original.clone();
         ui.separator();
         ui.label(format!("slot {index}"));
         ui.horizontal(|ui| {
             ui.label("Name");
-            if ui.text_edit_singleline(&mut material.name).changed() {
-                self.dirty = true;
-            }
+            ui.text_edit_singleline(&mut material.name);
         });
         // One row per map: what the material wears, with a thumbnail of it.
         // Every map the shaders read has a row here, so the four of them
@@ -5909,7 +5966,6 @@ impl OpenForgeApp {
             });
             if map != material.map(kind) {
                 material.set_map(kind, map);
-                self.dirty = true;
             }
         }
         if texture_names.is_empty() {
@@ -5928,19 +5984,29 @@ impl OpenForgeApp {
                 rgba.b() as f32 / 255.0,
                 rgba.a() as f32 / 255.0,
             );
-            self.dirty = true;
         }
-        if ui
-            .add(egui::Slider::new(&mut material.shininess, 1.0..=256.0).text("Shininess"))
-            .changed()
-        {
-            self.dirty = true;
-        }
-        if ui
-            .add(egui::Slider::new(&mut material.opacity, 0.0..=1.0).text("Opacity"))
-            .changed()
-        {
-            self.dirty = true;
+        ui.add(egui::Slider::new(&mut material.shininess, 1.0..=256.0).text("Shininess"));
+        ui.add(egui::Slider::new(&mut material.opacity, 0.0..=1.0).text("Opacity"));
+        if material != original {
+            // A map pick is a discrete choice, so it commits as one undo step.
+            // The free fields around it (name, colour, sliders) stay live like
+            // every other drag and are written back without one.
+            let map_changed = MapKind::ALL
+                .iter()
+                .any(|kind| material.map(*kind) != original.map(*kind));
+            if map_changed {
+                self.with_edit("Map Texture", move |app| {
+                    if let Some(slot) = app.materials_mut().materials.get_mut(index) {
+                        *slot = material;
+                    }
+                });
+            } else {
+                if let Some(slot) = self.materials_mut().materials.get_mut(index) {
+                    *slot = material;
+                }
+                self.dirty = true;
+                self.modified = true;
+            }
         }
         ui.horizontal(|ui| {
             if ui
@@ -5949,9 +6015,11 @@ impl OpenForgeApp {
                 .clicked()
             {
                 if let Some(path) = rfd_pick_texture() {
-                    if let Some(texture) = self.load_texture(&path) {
-                        self.map_texture_to_current(texture);
-                    }
+                    self.with_edit("Load Texture", |app| {
+                        if let Some(texture) = app.load_texture(&path) {
+                            app.map_texture_to_current(texture);
+                        }
+                    });
                 }
             }
             if ui
@@ -5959,8 +6027,10 @@ impl OpenForgeApp {
                 .on_hover_text("Add a procedural checkerboard and map it onto this material")
                 .clicked()
             {
-                let texture = self.add_checker_texture();
-                self.map_texture_to_current(texture);
+                self.with_edit("Add Checker", |app| {
+                    let texture = app.add_checker_texture();
+                    app.map_texture_to_current(texture);
+                });
             }
             if ui
                 .checkbox(&mut self.uv_texture_background, "UV background")
@@ -8301,8 +8371,8 @@ impl OpenForgeApp {
     /// The bake reads the material as it is and writes a texture in the
     /// layout the UVs already use; the new texture is appended to the library
     /// and pointed at by the material's diffuse map, so the model shows what
-    /// was baked. Library edits are not undo snapshots (the same rule every
-    /// other material edit follows), so this does not push an undo entry.
+    /// was baked. The library is part of the undo snapshot, so the texture and
+    /// the map that points at it are one step.
     fn bake_material(&mut self, id: NodeId, size: u32) {
         let Some(mesh) = self.scene.get(id).ok().and_then(|n| n.mesh()).cloned() else {
             self.status = "That node has no mesh.".to_string();
@@ -8315,24 +8385,28 @@ impl OpenForgeApp {
         let index = self.current_material;
         let material = self.materials.resolve(index as u32).clone();
         let size = size.clamp(16, 4096);
-        let opts = openforge_materials::BakeOptions {
-            size,
-            shading: self.settings.shading_mode,
-            shade: self.settings.shade_options(),
-            ..openforge_materials::BakeOptions::default()
-        };
-        let texture = openforge_materials::bake_mesh(
-            &mesh,
-            &material,
-            &self.materials,
-            format!("Baked {}", material.name),
-            &opts,
-        );
-        let texture_index = self.materials.add_texture(texture);
-        if let Some(slot) = self.materials.materials.get_mut(index) {
-            slot.diffuse_map = Some(texture_index);
-        }
-        self.dirty = true;
+        let mut texture_index = 0;
+        self.with_edit("Bake Material", |app| {
+            let opts = openforge_materials::BakeOptions {
+                size,
+                shading: app.settings.shading_mode,
+                shade: app.settings.shade_options(),
+                ..openforge_materials::BakeOptions::default()
+            };
+            let texture = openforge_materials::bake_mesh(
+                &mesh,
+                &material,
+                &app.materials,
+                format!("Baked {}", material.name),
+                &opts,
+            );
+            let library = app.materials_mut();
+            texture_index = library.add_texture(texture);
+            if let Some(slot) = library.materials.get_mut(index) {
+                slot.diffuse_map = Some(texture_index);
+            }
+            app.texture_epoch += 1;
+        });
         self.status = format!(
             "Baked {} face(s) into texture {texture_index} ({size} px), now `{}`'s base colour.",
             mesh.face_count(),
@@ -10906,7 +10980,7 @@ mod tests {
         assert_eq!(app.texture_epoch, 1);
 
         // A small texture still reaches the GPU at the array's one size.
-        app.materials.add_texture(Texture::checkerboard("tiny", 8, 2, [255, 0, 0, 255], [0, 0, 255, 255]));
+        app.materials_mut().add_texture(Texture::checkerboard("tiny", 8, 2, [255, 0, 0, 255], [0, 0, 255, 255]));
         app.texture_epoch += 1;
         let layers = app.texture_layers();
         assert_eq!(layers.len(), 3);
@@ -11021,7 +11095,7 @@ mod tests {
         app.map_texture_to_current(index);
         // The same texture stands in for each of the other kinds, so every
         // layer slot is filled from the field its kind reads.
-        let material = &mut app.materials.materials[1];
+        let material = &mut app.materials_mut().materials[1];
         material.normal_map = Some(index);
         material.specular_map = Some(index);
         material.emissive_map = Some(index);
@@ -11058,7 +11132,7 @@ mod tests {
         // A checkerboard emissive map adds its texel to every painted face, so
         // the picture warms towards the checker's own colours.
         let index = app.add_checker_texture();
-        app.materials.materials[1].emissive_map = Some(index);
+        app.materials_mut().materials[1].emissive_map = Some(index);
         let glowing = painted_fills(&paint_once(&ctx, &mut app, frame(1.0, pos, None)));
         let warmth = |fills: &[egui::Color32]| {
             fills
@@ -11077,7 +11151,7 @@ mod tests {
         // Taking the emissive map off and putting it on the diffuse slot
         // instead turns the faces into texture-painted meshes, which egui
         // draws as mesh shapes rather than flat fills.
-        let material = &mut app.materials.materials[1];
+        let material = &mut app.materials_mut().materials[1];
         material.emissive_map = None;
         material.diffuse_map = Some(index);
         let mapped = paint_once(&ctx, &mut app, frame(2.0, pos, None));
@@ -11282,6 +11356,63 @@ mod tests {
     fn slot_linear(app: &OpenForgeApp, slot: u32) -> [f32; 4] {
         let srgb = viewport::material_base(app.materials.resolve(slot), false, false);
         openforge_render::gpu::linear_from_srgb_u8([srgb[0], srgb[1], srgb[2]])
+    }
+
+    #[test]
+    fn a_new_material_is_one_undo_step() {
+        let (mut app, _id) = app_ready_to_move();
+        let before = app.materials.material_count();
+        assert_eq!(app.current_material, 0);
+
+        let slot = app.duplicate_current_material();
+        assert_eq!(app.materials.material_count(), before + 1);
+        assert_eq!(app.current_material, slot);
+        assert_eq!(app.materials.resolve(slot as u32).name, "Default copy");
+        assert_eq!(app.undo.undo_label(), Some("New Material"));
+
+        app.undo_edit();
+        assert_eq!(app.materials.material_count(), before, "undo removes the copy");
+        assert_eq!(app.current_material, 0, "and puts the panel back on the default");
+
+        app.redo_edit();
+        assert_eq!(app.materials.material_count(), before + 1);
+        assert_eq!(app.current_material, slot);
+    }
+
+    #[test]
+    fn deleting_a_material_comes_back_with_the_panels_selection() {
+        let (mut app, _id) = app_ready_to_move();
+        let before = app.materials.material_count();
+        let slot = app.duplicate_current_material();
+        let epoch = app.texture_epoch;
+
+        app.delete_current_material();
+        assert_eq!(app.materials.material_count(), before);
+        assert_eq!(app.undo.undo_label(), Some("Delete Material"));
+
+        app.undo_edit();
+        assert_eq!(app.materials.material_count(), before + 1, "the entry is back");
+        assert_eq!(app.current_material, slot, "and so is the panel's selection");
+        assert!(app.texture_epoch > epoch, "the viewports re-read the library");
+    }
+
+    #[test]
+    fn a_texture_and_the_map_that_wears_it_undo_together() {
+        let (mut app, _id) = app_ready_to_move();
+        let before = app.materials.texture_count();
+        // The Checker button's two halves, in one edit.
+        app.with_edit("Add Checker", |app| {
+            let texture = app.add_checker_texture();
+            app.map_texture_to_current(texture);
+        });
+        assert_eq!(app.materials.texture_count(), before + 1);
+        assert_eq!(app.materials.resolve(0).diffuse_map, Some(before));
+
+        let epoch = app.texture_epoch;
+        app.undo_edit();
+        assert_eq!(app.materials.texture_count(), before);
+        assert_eq!(app.materials.resolve(0).diffuse_map, None);
+        assert!(app.texture_epoch > epoch);
     }
 
     #[test]
@@ -11542,9 +11673,11 @@ mod tests {
             n.transform.translation = Vec3::new(1.0, 2.0, 3.0);
             n.lod = Some(2);
         }
-        app.materials.materials[1].diffuse = Vec4::new(0.1, 0.2, 0.3, 1.0);
-        app.materials.textures.push(Texture::solid("checker", 2, 2, [255, 0, 255, 255]));
-        app.materials.materials[1].diffuse_map = Some(0);
+        app.materials_mut().materials[1].diffuse = Vec4::new(0.1, 0.2, 0.3, 1.0);
+        app.materials_mut()
+            .textures
+            .push(Texture::solid("checker", 2, 2, [255, 0, 255, 255]));
+        app.materials_mut().materials[1].diffuse_map = Some(0);
         let mut clip = Clip::new("Spin");
         let mut track = TransformTrack::targeting(node);
         track.add_rotation_key(0.0, Quat::IDENTITY, Interp::Linear);
@@ -11571,7 +11704,7 @@ mod tests {
         // Wreck the document (and leave a stale rig pointing at old ids),
         // then open the file back.
         app.new_scene();
-        app.materials = MaterialLibrary::new();
+        app.materials = Arc::new(MaterialLibrary::new());
         app.anim = Player::new();
         app.rig_node = Some(node);
         app.rig_bind = vec![Vec3::ZERO];
@@ -13686,7 +13819,7 @@ mod tests {
         app.scene = Scene::new();
         let id = app.scene.create_mesh("Quad", mesh);
         app.selection.select_node(id);
-        app.materials.materials[0].diffuse = glam::Vec4::ONE;
+        app.materials_mut().materials[0].diffuse = glam::Vec4::ONE;
 
         let before = app.materials.texture_count();
         app.bake_material(id, 32);
@@ -13720,12 +13853,21 @@ mod tests {
         app.bake_material(empty, 32);
         assert_eq!(app.status, "That node has no mesh.");
         assert_eq!(app.materials.texture_count(), before + 2);
+
+        // A bake is one undo step: the texture and the map go back together.
+        app.undo_edit();
+        assert_eq!(app.materials.texture_count(), before + 1);
+        app.undo_edit();
+        assert_eq!(app.materials.texture_count(), before);
+        assert_eq!(app.materials.resolve(0).diffuse_map, None);
+        app.redo_edit();
+        assert_eq!(app.materials.resolve(0).diffuse_map, Some(before));
     }
 
     #[test]
     fn a_library_texture_saves_to_a_png_file() {
         let mut app = OpenForgeApp::with_gpu(None);
-        let index = app.materials.add_texture(Texture::checkerboard(
+        let index = app.materials_mut().add_texture(Texture::checkerboard(
             "bake",
             4,
             2,
