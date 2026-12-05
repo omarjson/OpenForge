@@ -1,6 +1,7 @@
 //! The OpenForge application: UI layout, viewport interaction, and the glue
 //! between egui and the openforge-core scene model.
 
+use crate::curve_view;
 use crate::file_options::{self, FileOptions, UpAxis};
 use crate::gizmo;
 use crate::gpu_viewport::{self, GpuViewport};
@@ -11,7 +12,9 @@ use crate::viewport::{self, Camera, SnapKind, ViewKind};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use openforge_animation::{Clip, ClipLibrary, Interp, Player, TransformTrack};
+use openforge_animation::{
+    plot_clip, Clip, ClipLibrary, CurveChannel, CurveSample, Interp, Player, TransformTrack,
+};
 use openforge_core::math::{Ray, Transform};
 use openforge_core::mesh::{self, Mesh};
 use openforge_core::node::NodeKind;
@@ -331,6 +334,8 @@ pub struct OpenForgeApp {
     /// clip, and the factor its Stretch scales every key time by.
     clip_shift: f32,
     clip_stretch: f32,
+    /// The channel the timeline's curve strip plots.
+    curve_channel: CurveChannel,
     /// Whether the viewport was interacted with this frame (drives repaint).
     dirty: bool,
     show_outliner: bool,
@@ -511,6 +516,7 @@ impl OpenForgeApp {
             key_drag: None,
             clip_shift: 0.0,
             clip_stretch: 1.0,
+            curve_channel: CurveChannel::PositionY,
             dirty: true,
             show_outliner: true,
             show_properties: true,
@@ -6951,7 +6957,136 @@ impl OpenForgeApp {
             if self.key_selected.is_some() {
                 self.handle_key_easing(ui);
             }
+            self.handle_curve_strip(ui);
         });
+    }
+
+    /// The curve strip under the key row: the picked node's chosen channel
+    /// drawn across the current clip, its keys ticked along the bottom edge and
+    /// the playhead marked. A click or drag on the strip scrubs.
+    fn handle_curve_strip(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Curve:");
+            egui::ComboBox::from_id_salt("curve_channel")
+                .selected_text(self.curve_channel.label())
+                .show_ui(ui, |ui| {
+                    for channel in CurveChannel::ALL {
+                        if ui
+                            .selectable_label(self.curve_channel == channel, channel.label())
+                            .clicked()
+                        {
+                            self.curve_channel = channel;
+                        }
+                    }
+                });
+            ui.label(
+                "Position Px/Py/Pz, rotation Rx/Ry/Rz in degrees, scale Sx/Sy/Sz",
+            )
+            .on_hover_text("The channel the strip plots for the selected node");
+        });
+
+        let samples = self.curve_samples();
+        let keys = self.curve_key_times();
+        let width = ui.available_width().max(120.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 84.0), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+        let Some(bounds) = curve_view::bounds(&samples) else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "select one node the clip drives to plot its curve",
+                egui::FontId::proportional(11.0),
+                ui.visuals().weak_text_color(),
+            );
+            return;
+        };
+        // Zero in view: a flat channel reads as a line through the middle and
+        // the zero line is what tells a rise from a fall.
+        if bounds.min_value <= 0.0 && bounds.max_value >= 0.0 {
+            let y = curve_view::to_screen(
+                rect,
+                &bounds,
+                &CurveSample {
+                    time: bounds.min_time,
+                    value: 0.0,
+                },
+            )
+            .y;
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.4)),
+            );
+        }
+        let points: Vec<egui::Pos2> = samples
+            .iter()
+            .map(|sample| curve_view::to_screen(rect, &bounds, sample))
+            .collect();
+        if points.len() >= 2 {
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(1.5_f32, ui.visuals().hyperlink_color),
+            ));
+        }
+        // Keys tick along the bottom edge, where they cannot hide the curve.
+        for time in keys {
+            let x = curve_view::x_at_time(rect, &bounds, time);
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.bottom()),
+                    egui::pos2(x, rect.bottom() - 6.0),
+                ],
+                egui::Stroke::new(1.0_f32, ui.visuals().strong_text_color()),
+            );
+        }
+        let time = self.anim.time;
+        if time >= bounds.min_time && time <= bounds.max_time {
+            let x = curve_view::x_at_time(rect, &bounds, time);
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 170, 60)),
+            );
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            self.scrub_to(curve_view::time_at_x(rect, &bounds, pos.x));
+        }
+    }
+
+    /// The curve strip's samples: the selected node's plotted channel over the
+    /// current clip. Empty when no clip drives the one selected node.
+    fn curve_samples(&self) -> Vec<CurveSample> {
+        // A smooth line across any clip length; the strip is ~1000 px wide.
+        const CURVE_STEPS: usize = 200;
+        let Ok((clip_name, id)) = self.key_edit_target() else {
+            return Vec::new();
+        };
+        let Some(clip) = self.anim.library().clip(&clip_name) else {
+            return Vec::new();
+        };
+        let duration = clip.duration();
+        if duration <= 0.0 {
+            return Vec::new();
+        }
+        plot_clip(clip, id, self.curve_channel, 0.0, duration, CURVE_STEPS)
+    }
+
+    /// The times the plotted node's clip holds keys at, for the strip's ticks.
+    fn curve_key_times(&self) -> Vec<f64> {
+        let Ok((clip_name, id)) = self.key_edit_target() else {
+            return Vec::new();
+        };
+        self.anim
+            .library()
+            .clip(&clip_name)
+            .and_then(|clip| {
+                clip.tracks()
+                    .iter()
+                    .rev()
+                    .find(|track| track.target == Some(id))
+            })
+            .map(|track| track.key_times())
+            .unwrap_or_default()
     }
 
     /// The easing picker under the key row: the four modes, with the picked
@@ -12136,6 +12271,39 @@ mod tests {
         app.key_selected = Some(0.0);
         assert_eq!(app.selected_key_interp(), Some(Interp::Linear));
         assert_eq!(track(&app).rotation.sample(0.25).unwrap(), linear);
+    }
+
+    #[test]
+    fn the_curve_strip_plots_the_channel_the_clip_animates() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Spin", Mesh::new());
+        app.selection.select_node(id);
+        app.add_spin_clip();
+
+        // The spin turns about Y a full circle, so its curve rises the whole
+        // way: unwrapped, it passes 180 and 270 instead of flipping to -90.
+        app.curve_channel = CurveChannel::RotationY;
+        let samples = app.curve_samples();
+        assert!(samples.len() > 20, "{} samples", samples.len());
+        assert_eq!(samples.first().unwrap().time, 0.0);
+        assert!(samples.iter().any(|s| s.value > 200.0), "past half a turn");
+        assert!(samples.windows(2).all(|pair| pair[1].value >= pair[0].value - 1e-3));
+        let keys = app.curve_key_times();
+        assert!(keys.len() >= 3, "the spin keys several times: {keys:?}");
+        assert_eq!(keys.first().copied(), Some(0.0));
+
+        // A spin animates no position: that channel is one flat line at zero,
+        // which is a plotted curve, not an empty one.
+        app.curve_channel = CurveChannel::PositionY;
+        let flat = app.curve_samples();
+        assert!(!flat.is_empty());
+        assert!(flat.iter().all(|s| s.value.abs() < 1e-6));
+
+        // Nothing selected means nothing plotted, and no key ticks either.
+        app.selection.clear();
+        assert!(app.curve_samples().is_empty());
+        assert!(app.curve_key_times().is_empty());
     }
 
     #[test]

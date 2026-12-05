@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod curve_view;
 mod file_options;
 mod gizmo;
 mod gpu_viewport;

@@ -12,12 +12,14 @@
 //!    `(NodeId, Transform)` pairs to apply to the scene.
 
 pub mod clip;
+pub mod curve;
 pub mod interpolation;
 pub mod keyframe;
 pub mod player;
 pub mod track;
 
 pub use clip::{Clip, ClipLibrary, TransformTrack};
+pub use curve::{plot_clip, CurveChannel, CurveSample};
 pub use interpolation::{slerp, Interp, Interpolatable};
 pub use keyframe::Key;
 pub use player::Player;
