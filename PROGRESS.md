@@ -27,7 +27,7 @@ APPLICATION SURFACE
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  80%
 
-Measured from the repo: 13 crates · 852 test fns · 52,042 lines of Rust
+Measured from the repo: 13 crates · 853 test fns · 52,218 lines of Rust
 Exact mean of the curated area scores: 80.8% (sum 1294 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```

@@ -6,6 +6,13 @@
 //! is close enough or the iteration budget runs out. Only rotations change, so
 //! bone lengths and joint offsets are exactly preserved — the chain bends, it
 //! never stretches.
+//!
+//! CCD has one well-known fixed point: a chain that points *straight at* the
+//! target with its tip short of (or past) it can turn no joint, because every
+//! joint sees the target on its own line. When a whole pass turns nothing and
+//! the target is inside the chain's reach, the solver nudges the joint nearest
+//! the tip a few degrees sideways and keeps going, so that bent solution is
+//! found instead of reported as a stall.
 
 use glam::{Mat3, Quat, Vec3};
 
@@ -69,6 +76,13 @@ pub struct IkSolution {
 /// left alone. A target the chain cannot reach is not an error: the solver
 /// does its best and reports `reached: false` with the remaining `error`.
 ///
+/// A pass that cannot turn any joint is a fixed point, not necessarily a
+/// failure: when the target is inside the chain's reach the solver nudges the
+/// joint nearest the tip sideways and solves on, then (if that kick is undone)
+/// the chain's root, up to [`MAX_NUDGES`] kicks — which is how a target just
+/// inside reach gets its bent solution rather than a stall on the straight
+/// line. A target out of reach is left alone.
+///
 /// An empty chain changes nothing and reports an infinite error; a target
 /// that is not a finite point is refused with [`RigError::InvalidTarget`], and
 /// a chain index the skeleton does not hold with [`RigError::InvalidBone`].
@@ -98,6 +112,7 @@ pub fn solve_ccd(
 
     let mut error = tip_error(skeleton, tip, target);
     let mut iterations = 0;
+    let mut nudges = 0;
     while iterations < settings.iterations && error > settings.tolerance {
         // From the joint nearest the tip back to the chain's root: swinging a
         // near joint moves the whole end of the chain the most.
@@ -108,10 +123,31 @@ pub fn solve_ccd(
         error = tip_error(skeleton, tip, target);
         iterations += 1;
         if !moved {
-            // A pass where no joint could turn is a fixed point: the chain is
-            // straight through the target (or out of reach along that line).
-            // More passes would report the same answer, so stop here.
-            break;
+            // A pass where no joint could turn is the straight-chain fixed
+            // point: every joint sees the target on its own line. If the
+            // target is inside the chain's reach a bent solution exists, so
+            // kick the chain off the line and keep solving. Out of reach (or
+            // a single link, which cannot bend) there is nothing to find, and
+            // more passes would repeat the same answer.
+            if nudges >= MAX_NUDGES || chain.len() < 3 || !target_inside_reach(skeleton, chain, target)
+            {
+                break;
+            }
+            // The joint nearest the tip bends only the last link and keeps
+            // the rest where it is — enough for a chain that stalled slightly
+            // off-axis. A chain whose shoulder still points straight at the
+            // target slides back onto that line, so the second kick turns the
+            // root instead and takes every joint off it.
+            let pivot = if nudges == 0 {
+                chain[chain.len() - 2]
+            } else {
+                chain[0]
+            };
+            if !nudge_chain(skeleton, pivot, target, NUDGE_RADIANS)? {
+                break;
+            }
+            nudges += 1;
+            error = tip_error(skeleton, tip, target);
         }
     }
     Ok(IkSolution {
@@ -130,13 +166,19 @@ fn tip_error(skeleton: &Skeleton, tip: usize, target: Vec3) -> f32 {
         .unwrap_or(f32::INFINITY)
 }
 
+/// Most sideways nudges [`solve_ccd`] will spend breaking a straight-chain
+/// fixed point before it gives up: first the joint nearest the tip, then the
+/// chain's root.
+pub const MAX_NUDGES: usize = 2;
+
+/// How far one nudge turns a joint, in radians (about 3°).
+const NUDGE_RADIANS: f32 = 0.05;
+
 /// Turn `joint` about the world axis that swings the chain's tip toward
 /// `target`.
 ///
-/// The turn is taken in world space and written back as the joint's local
-/// rotation: `local' = parent_world⁻¹ · turn · parent_world · local`, which
-/// leaves every other joint and every translation untouched. Returns whether
-/// the joint actually turned.
+/// Returns whether the joint actually turned; the turn itself goes through
+/// [`turn_joint`].
 fn turn_joint_toward(
     skeleton: &mut Skeleton,
     joint: usize,
@@ -166,8 +208,26 @@ fn turn_joint_toward(
     if !angle.is_finite() || angle < 1e-6 {
         return Ok(false);
     }
-    let turn = Quat::from_axis_angle(axis.normalize(), angle);
+    turn_joint(skeleton, joint, axis, angle)
+}
 
+/// Turn a joint about a world axis by `angle` radians.
+///
+/// The turn is taken in world space and written back as the joint's local
+/// rotation: `local' = parent_world⁻¹ · turn · parent_world · local`, which
+/// leaves every other joint and every translation untouched. Returns whether
+/// the joint actually turned.
+fn turn_joint(
+    skeleton: &mut Skeleton,
+    joint: usize,
+    axis: Vec3,
+    angle: f32,
+) -> Result<bool, RigError> {
+    let axis = axis.normalize_or_zero();
+    if axis == Vec3::ZERO || !angle.is_finite() || angle.abs() < 1e-6 {
+        return Ok(false);
+    }
+    let turn = Quat::from_axis_angle(axis, angle);
     let parent_rotation = skeleton
         .bones()
         .get(joint)
@@ -179,6 +239,62 @@ fn turn_joint_toward(
     let rotated = parent_rotation.inverse() * turn * parent_rotation * local;
     skeleton.set_pose_rotation(joint, rotated.normalize())?;
     Ok(true)
+}
+
+/// Whether `target` lies strictly inside the sphere the chain's own link
+/// lengths reach — that is, whether a bent solution exists at all.
+fn target_inside_reach(skeleton: &Skeleton, chain: &[usize], target: Vec3) -> bool {
+    let Some(&root) = chain.first() else {
+        return false;
+    };
+    let Ok(root_world) = skeleton.world_matrix(root) else {
+        return false;
+    };
+    let root_position = root_world.transform_point3(Vec3::ZERO);
+    let mut reach = 0.0f32;
+    for pair in chain.windows(2) {
+        let (Ok(a), Ok(b)) = (
+            skeleton.world_matrix(pair[0]),
+            skeleton.world_matrix(pair[1]),
+        ) else {
+            return false;
+        };
+        reach += a
+            .transform_point3(Vec3::ZERO)
+            .distance(b.transform_point3(Vec3::ZERO));
+    }
+    root_position.distance(target) < reach - 1e-3
+}
+
+/// Bend the chain off the straight line through the target: turn `pivot` by
+/// `angle` radians about an axis perpendicular to the direction it has to
+/// reach.
+///
+/// CCD's fixed point has the tip, the target and every joint collinear, so any
+/// perpendicular axis turns the tip off that line and gives the next passes
+/// something to fold.
+fn nudge_chain(
+    skeleton: &mut Skeleton,
+    pivot: usize,
+    target: Vec3,
+    angle: f32,
+) -> Result<bool, RigError> {
+    let Ok(world) = skeleton.world_matrix(pivot) else {
+        return Ok(false);
+    };
+    let position = world.transform_point3(Vec3::ZERO);
+    let to_target = target - position;
+    if to_target.length_squared() < 1e-12 {
+        return Ok(false);
+    }
+    let mut axis = to_target.cross(Vec3::Y);
+    if axis.length_squared() < 1e-12 {
+        axis = to_target.cross(Vec3::X);
+    }
+    if axis.length_squared() < 1e-12 {
+        return Ok(false);
+    }
+    turn_joint(skeleton, pivot, axis, angle)
 }
 
 #[cfg(test)]
@@ -237,6 +353,65 @@ mod tests {
             let local = skeleton.pose_local(index).unwrap();
             assert!((local.translation - expected).length() < 1e-6);
         }
+    }
+
+    #[test]
+    fn a_target_just_inside_reach_is_reached_instead_of_stalling() {
+        // The classic CCD fixed point: the chain points exactly at the target
+        // (straight up its own links), so every joint sees the target on its
+        // own line and none can turn — yet the tip is only two units out while
+        // the target sits at 1.6, inside reach. A bent solution exists; the
+        // solver has to nudge the chain off the line to find it.
+        let mut skeleton = chain_bones(3, 1.0);
+        let target = Vec3::new(0.0, 1.6, 0.0);
+        let solution = solve_ccd(
+            &mut skeleton,
+            &[0, 1, 2],
+            target,
+            IkSettings {
+                tolerance: 1e-3,
+                iterations: 128,
+            },
+        )
+        .unwrap();
+        assert!(
+            solution.reached,
+            "error {} after {} passes (nudges are capped at {MAX_NUDGES})",
+            solution.error, solution.iterations
+        );
+        let tip = joint(&skeleton, 2);
+        assert!(tip.distance(target) <= 1e-3, "tip at {tip:?}");
+
+        // The bend is real: both links are still exactly one unit long, and
+        // the chain is no longer the straight line it started as.
+        let root = joint(&skeleton, 0);
+        let middle = joint(&skeleton, 1);
+        assert!((root.distance(middle) - 1.0).abs() < 1e-4);
+        assert!((middle.distance(tip) - 1.0).abs() < 1e-4);
+        let first = (middle - root).normalize();
+        let second = (tip - middle).normalize();
+        assert!(
+            first.dot(second) < 0.999,
+            "the chain bent instead of staying straight: {}",
+            first.dot(second)
+        );
+
+        // The same straight chain aiming at a target further out than it can
+        // reach has nothing to find: it is left on the line, one unit short,
+        // rather than being bent toward a point it cannot touch.
+        let mut skeleton = chain_bones(3, 1.0);
+        let solution = solve_ccd(
+            &mut skeleton,
+            &[0, 1, 2],
+            Vec3::new(0.0, 3.0, 0.0),
+            IkSettings::default(),
+        )
+        .unwrap();
+        assert!(!solution.reached);
+        assert!((solution.error - 1.0).abs() < 1e-3, "error {}", solution.error);
+        let straight = (joint(&skeleton, 1) - joint(&skeleton, 0)).normalize();
+        let still = (joint(&skeleton, 2) - joint(&skeleton, 1)).normalize();
+        assert!(straight.dot(still) > 0.9999, "left straight, not nudged");
     }
 
     #[test]
@@ -336,3 +511,4 @@ mod tests {
         assert!((before - after).length() < 1e-5);
     }
 }
+
