@@ -7,6 +7,8 @@ pub enum MaterialError {
     Io { path: String, message: String },
     #[error("failed to decode image `{path}`: {message}")]
     Decode { path: String, message: String },
+    #[error("failed to encode image `{path}`: {message}")]
+    Encode { path: String, message: String },
 }
 
 impl MaterialError {
@@ -21,6 +23,14 @@ impl MaterialError {
     /// Build a [`MaterialError::Decode`] from a source label and cause.
     pub fn decode(source: impl Into<String>, cause: impl std::fmt::Display) -> Self {
         MaterialError::Decode {
+            path: source.into(),
+            message: cause.to_string(),
+        }
+    }
+
+    /// Build a [`MaterialError::Encode`] from a source label and cause.
+    pub fn encode(source: impl Into<String>, cause: impl std::fmt::Display) -> Self {
+        MaterialError::Encode {
             path: source.into(),
             message: cause.to_string(),
         }

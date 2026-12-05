@@ -104,7 +104,9 @@ impl MaterialLibrary {
             log::error!("failed to load texture `{}`: {e}", path.display());
             match &e {
                 MaterialError::Io { .. } => CoreError::Invalid("failed to read texture file"),
-                MaterialError::Decode { .. } => CoreError::Invalid("failed to decode texture file"),
+                MaterialError::Decode { .. } | MaterialError::Encode { .. } => {
+                    CoreError::Invalid("failed to decode texture file")
+                }
             }
         })
     }
@@ -119,6 +121,35 @@ impl MaterialLibrary {
         let bytes = std::fs::read(path).map_err(|e| MaterialError::io(path, e))?;
         let texture = Texture::from_encoded(name, &bytes)?;
         Ok(self.add_texture(texture))
+    }
+
+    /// Write one of the library's textures to a PNG file.
+    ///
+    /// This is the way a bake — or any other texture the app made — leaves the
+    /// app: the file is a plain RGBA8 PNG, the same thing
+    /// [`MaterialLibrary::load_texture_from_file`] reads back.
+    pub fn save_texture_to_file(&self, index: usize, path: &Path) -> CoreResult<()> {
+        self.try_save_texture_to_file(index, path).map_err(|e| {
+            log::error!("failed to save texture {index} to `{}`: {e}", path.display());
+            CoreError::Invalid("failed to save texture file")
+        })
+    }
+
+    /// Like [`MaterialLibrary::save_texture_to_file`] but surfaces the full
+    /// [`MaterialError`] (a missing texture, an empty one, I/O).
+    pub fn try_save_texture_to_file(
+        &self,
+        index: usize,
+        path: &Path,
+    ) -> Result<(), MaterialError> {
+        let Some(texture) = self.textures.get(index) else {
+            return Err(MaterialError::encode(
+                format!("texture {index}"),
+                "no texture at that index",
+            ));
+        };
+        let png = texture.encode_png()?;
+        std::fs::write(path, png).map_err(|e| MaterialError::io(path, e))
     }
 }
 
@@ -180,6 +211,39 @@ mod tests {
         assert_eq!(map.sample_nearest(0.1, 0.1), [0, 0, 0, 0]);
         // x = 7, y = 0 falls in an odd cell: the second checker color.
         assert_eq!(map.sample_nearest(0.9, 0.1), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_saved_texture_loads_back_texel_for_texel() {
+        let mut lib = MaterialLibrary::new();
+        let source = Texture::checkerboard("baked", 4, 2, [200, 100, 0, 255], [0, 50, 250, 128]);
+        let index = lib.add_texture(source.clone());
+        let path = std::env::temp_dir().join(format!(
+            "openforge-materials-save-test-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        lib.save_texture_to_file(index, &path).expect("save png");
+
+        let mut back = MaterialLibrary::new();
+        let loaded = back.load_texture_from_file(&path).expect("read png back");
+        assert_eq!(back.textures[loaded].pixels, source.pixels);
+        assert_eq!((back.textures[loaded].width, back.textures[loaded].height), (4, 4));
+
+        // A missing texture and an empty one are refusals, not empty files.
+        assert!(matches!(
+            lib.try_save_texture_to_file(9, &path),
+            Err(MaterialError::Encode { .. })
+        ));
+        let empty = lib.add_texture(Texture::solid("empty", 0, 0, [0; 4]));
+        assert!(matches!(
+            lib.try_save_texture_to_file(empty, &path),
+            Err(MaterialError::Encode { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

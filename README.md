@@ -375,9 +375,9 @@ mostly application surface. Natural next steps:
 - A deeper UV editor: island weld/split/mirror, snapping, and the live sync
   with the 3D face selection are in (with a per-face material assignable from
   the canvas), a least-squares conformal unwrap, packing that respects a chosen
-  scale and baking the shaded surface into the layout are in; what is left is
-  baking auxiliary passes (object-space normals, ambient occlusion) and a bake
-  on the GPU path.
+  scale and baking the shaded surface into the layout — written out as a PNG —
+  are in; what is left is baking auxiliary passes (object-space normals,
+  ambient occlusion) and a bake on the GPU path.
 - A deeper rig: the bone chain, the pose, the weights (assign, blend, smooth
   and a brush) are in; what is left is a bone hierarchy drawn in the viewport,
   constraints and IK, and the weights on the GPU path.

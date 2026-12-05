@@ -7584,6 +7584,28 @@ impl OpenForgeApp {
                 let size = self.uv.bake_size;
                 self.bake_material(id, size);
             }
+            // A bake is only useful once it can leave the app: the material's
+            // base-colour texture — the bake, or any loaded map — goes out as
+            // a plain PNG.
+            let base_map = self.materials.resolve(self.current_material as u32).diffuse_map;
+            if ui
+                .add_enabled(base_map.is_some(), egui::Button::new("Save Map…"))
+                .on_hover_text("Write the material's base-colour texture to a PNG file")
+                .clicked()
+            {
+                if let Some(texture) = base_map {
+                    let name = self
+                        .materials
+                        .textures
+                        .get(texture)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| "texture".to_string());
+                    if let Some(path) = rfd_save_file("PNG", &["png".to_string()], &format!("{name}.png"))
+                    {
+                        self.save_texture(texture, &path);
+                    }
+                }
+            }
         });
 
         ui.horizontal(|ui| {
@@ -7962,6 +7984,14 @@ impl OpenForgeApp {
             mesh.face_count(),
             material.name
         );
+    }
+
+    /// Write one library texture to `path` as a PNG and say what happened.
+    fn save_texture(&mut self, index: usize, path: &Path) {
+        match self.materials.try_save_texture_to_file(index, path) {
+            Ok(()) => self.status = format!("Saved texture {index} to {}.", path.display()),
+            Err(err) => self.status = format!("Could not save the texture: {err}"),
+        }
     }
 
     /// Scale then rotate the selected UVs about their centre, as one undo entry.
@@ -13086,6 +13116,42 @@ mod tests {
         app.bake_material(empty, 32);
         assert_eq!(app.status, "That node has no mesh.");
         assert_eq!(app.materials.texture_count(), before + 2);
+    }
+
+    #[test]
+    fn a_library_texture_saves_to_a_png_file() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        let index = app.materials.add_texture(Texture::checkerboard(
+            "bake",
+            4,
+            2,
+            [200, 100, 0, 255],
+            [0, 50, 250, 128],
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "openforge-app-save-test-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        app.save_texture(index, &path);
+        assert_eq!(
+            app.status,
+            format!("Saved texture {index} to {}.", path.display())
+        );
+        let bytes = std::fs::read(&path).expect("the file is there");
+        let back = Texture::from_encoded("back", &bytes).expect("a real PNG");
+        assert_eq!(back.pixels, app.materials.textures[index].pixels);
+
+        app.save_texture(99, &path);
+        assert!(
+            app.status.starts_with("Could not save the texture:"),
+            "a missing texture is reported: {}",
+            app.status
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -11,7 +11,7 @@ ENGINE
   Modeling ops (extrude, inset, bevel, mirror, weld, deformers) ████████████████░░░░  80%
   Boolean CSG                                          ████████████████░░░░  82%
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
-  Materials & textures                                 ████████████████░░░░  80%
+  Materials & textures                                 ████████████████░░░░  81%
   Animation (tracks, clips, playback, key editing)     ████████████████░░░░  83%
   Rigging & skinning                                   ███████████████░░░░░  79%
   UV math (project, unwrap, pack, edits)               ██████████████████░░  94%
@@ -27,8 +27,8 @@ APPLICATION SURFACE
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  80%
 
-Measured from the repo: 13 crates · 830 test fns · 50,450 lines of Rust
-Exact mean of the curated area scores: 80.2% (sum 1284 over 16 areas)
+Measured from the repo: 13 crates · 834 test fns · 50,645 lines of Rust
+Exact mean of the curated area scores: 80.3% (sum 1285 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 

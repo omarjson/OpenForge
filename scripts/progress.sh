@@ -44,7 +44,7 @@ Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII)|82|Engine
 Modeling ops (extrude, inset, bevel, mirror, weld, deformers)|80|Engine
 Boolean CSG|82|Engine
 Generators & algorithms (primitives, Catmull-Clark, noise, L-systems)|80|Engine
-Materials & textures|80|Engine
+Materials & textures|81|Engine
 Animation (tracks, clips, playback, key editing)|83|Engine
 Rigging & skinning|79|Engine
 UV math (project, unwrap, pack, edits)|94|Engine

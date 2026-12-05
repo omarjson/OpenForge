@@ -135,6 +135,36 @@ impl Texture {
         Ok(Texture { name: source, width, height, pixels: rgba.into_raw() })
     }
 
+    /// Encode the texture as a PNG byte stream.
+    ///
+    /// The bytes are exactly what [`Texture::from_encoded`] reads back, so a
+    /// texture round-trips through a file. An empty texture, or one whose pixel
+    /// data does not fill its extent, is a [`MaterialError::Encode`] rather
+    /// than a truncated file.
+    pub fn encode_png(&self) -> Result<Vec<u8>, MaterialError> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|texels| texels.checked_mul(4));
+        if self.is_empty() || expected != Some(self.pixels.len()) {
+            return Err(MaterialError::encode(
+                self.name.clone(),
+                format!(
+                    "{}x{} texture with {} byte(s) of pixel data",
+                    self.width,
+                    self.height,
+                    self.pixels.len()
+                ),
+            ));
+        }
+        let buffer = image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
+            .ok_or_else(|| MaterialError::encode(self.name.clone(), "short pixel data"))?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        buffer
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|e| MaterialError::encode(self.name.clone(), e))?;
+        Ok(out.into_inner())
+    }
+
     /// True when the texture has no texels to sample.
     pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0 || self.pixels.is_empty()
@@ -303,6 +333,31 @@ mod tests {
         let t = Texture::solid("s", 2, 2, RED);
         assert_eq!(t.pixel_at(2, 0), MISSING_TEXEL);
         assert_eq!(t.pixel_at(0, 2), MISSING_TEXEL);
+    }
+
+    #[test]
+    fn a_texture_round_trips_through_png() {
+        let original = Texture::checkerboard("checks", 4, 2, RED, BLUE);
+        let png = original.encode_png().unwrap();
+        assert_eq!(&png[..4], b"\x89PNG", "a real PNG stream");
+        let back = Texture::from_encoded("checks.png", &png).unwrap();
+        assert_eq!((back.width, back.height), (4, 4));
+        assert_eq!(back.pixels, original.pixels, "every texel survives");
+    }
+
+    #[test]
+    fn encoding_refuses_an_empty_or_mismatched_texture() {
+        let empty = Texture::solid("empty", 0, 0, RED);
+        assert!(matches!(
+            empty.encode_png(),
+            Err(MaterialError::Encode { .. })
+        ));
+        let mut short = Texture::solid("short", 2, 2, RED);
+        short.pixels.truncate(12);
+        assert!(matches!(
+            short.encode_png(),
+            Err(MaterialError::Encode { .. })
+        ));
     }
 
     #[test]
