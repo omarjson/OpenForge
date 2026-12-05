@@ -9,6 +9,7 @@
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use openforge_core::math::Ray;
+use openforge_rig::Skeleton;
 use openforge_materials::{MapKind, Material, MaterialLibrary};
 use std::collections::HashMap;
 use openforge_core::mesh::Mesh;
@@ -22,6 +23,47 @@ use std::collections::BTreeSet;
 /// projection ignores the distance (parallel rays), so the value only has to
 /// keep the scene between the near and far planes.
 const ORTHO_EYE: f32 = 500.0;
+
+/// The colour the rig overlay draws bones in: mint, distinct from the vertex
+/// dots, the seam marks and the selection tints.
+pub const BONE_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 240, 190);
+
+/// A bone as the viewport draws it: a joint (where the bone sits) and, for
+/// every bone but the root, the segment from its parent's joint to its own.
+///
+/// The skeleton stores joint offsets, not bone lengths, so the segment between
+/// two joints is the one thing that is actually defined — a root bone is a
+/// joint on its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BoneShape {
+    /// The bone's own joint, in the pose's world space.
+    pub joint: Vec3,
+    /// Parent joint to this joint, for every bone past the root.
+    pub segment: Option<[Vec3; 2]>,
+}
+
+/// Every bone of `skeleton`'s current pose, in hierarchy order, as the two
+/// points a viewport draws.
+///
+/// Empty for an empty skeleton. A bone whose pose matrix cannot be read is
+/// skipped rather than drawn at the origin, and a parent that cannot be read
+/// leaves the joint without a segment.
+pub fn bone_shapes(skeleton: &Skeleton) -> Vec<BoneShape> {
+    let world = skeleton.pose_world_matrices();
+    let mut shapes = Vec::with_capacity(skeleton.len());
+    for (index, bone) in skeleton.bones().iter().enumerate() {
+        let Some(matrix) = world.get(index) else {
+            continue;
+        };
+        let joint = matrix.transform_point3(Vec3::ZERO);
+        let segment = bone
+            .parent
+            .and_then(|parent| world.get(parent))
+            .map(|parent| [parent.transform_point3(Vec3::ZERO), joint]);
+        shapes.push(BoneShape { joint, segment });
+    }
+    shapes
+}
 
 /// Which projection a viewport shows.
 ///
@@ -1285,6 +1327,31 @@ mod tests {
     use openforge_core::mesh::Mesh;
     use openforge_core::selection::SelectLevel;
     use openforge_materials::Texture;
+
+    #[test]
+    fn bone_shapes_draw_a_joint_per_bone_and_a_segment_per_link() {
+        let skeleton = Skeleton::chain("bone", 3, Vec3::new(0.0, 1.0, 0.0));
+        let shapes = bone_shapes(&skeleton);
+        assert_eq!(shapes.len(), 3);
+        assert!(shapes[0].segment.is_none(), "the root has no parent to link to");
+        assert_eq!(shapes[0].joint, Vec3::ZERO);
+        assert!((shapes[1].joint - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        let link = shapes[2].segment.expect("a link to its parent");
+        assert!((link[0] - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        assert!((link[1] - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5);
+
+        // A posed bone carries the joints below it: the drawn chain bends.
+        let mut posed = Skeleton::chain("bone", 3, Vec3::new(0.0, 1.0, 0.0));
+        posed
+            .set_pose_rotation(1, glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
+            .unwrap();
+        let tip = bone_shapes(&posed)[2].joint;
+        // +90° about Z sends the bone's own +Y to -X, so the chain swings out.
+        assert!((tip.x + 1.0).abs() < 1e-4, "the bent chain swings out: {tip:?}");
+        assert!((tip.y - 1.0).abs() < 1e-4, "{tip:?}");
+
+        assert!(bone_shapes(&Skeleton::new()).is_empty());
+    }
 
     /// A quad in the XY plane, wound counter-clockwise seen from `+Z`.
     fn quad(z: f32) -> Mesh {

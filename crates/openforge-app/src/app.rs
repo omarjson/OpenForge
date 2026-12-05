@@ -3427,6 +3427,7 @@ impl OpenForgeApp {
         // editing aid): drawn last so the bold line wins where they overlap.
         self.paint_selected_edges(&painter, rect, pane);
         self.paint_seams(&painter, rect, pane);
+        self.paint_bones(&painter, rect, pane);
         // The transform gizmo sits above the geometry so its handles stay
         // grabbable even when they overlap the mesh — and it belongs to the
         // pane the tools work through.
@@ -6056,6 +6057,7 @@ impl OpenForgeApp {
         self.paint_vertex_dots(&painter, rect, pane);
         self.paint_selected_edges(&painter, rect, pane);
         self.paint_seams(&painter, rect, pane);
+        self.paint_bones(&painter, rect, pane);
         // The gizmo and the marquee belong to the pane the tools work
         // through.
         if pane == self.active_pane {
@@ -6077,6 +6079,46 @@ impl OpenForgeApp {
             egui::FontId::monospace(12.0),
             egui::Color32::from_gray(200),
         );
+    }
+
+    /// The rig, drawn over the shading: a joint per bone and a line from each
+    /// joint to its parent's, so the chain the weights follow is visible while
+    /// posing — the same three points the weight brush paints through.
+    ///
+    /// Shared by both viewports, like the other editing aids: each projects to
+    /// the same normalized device coordinates, so the bones land in the same
+    /// place either way.
+    fn paint_bones(&self, painter: &egui::Painter, rect: egui::Rect, pane: usize) {
+        let Some(skeleton) = self.rig_skeleton.as_ref() else {
+            return;
+        };
+        let shapes = viewport::bone_shapes(skeleton);
+        if shapes.is_empty() {
+            return;
+        }
+        let size = [rect.width(), rect.height()];
+        let aspect = size[0] / size[1].max(1.0);
+        let vp = self.cameras[pane].view_proj(aspect);
+        let project = |point: Vec3| {
+            viewport::project(vp, point, size)
+                .map(|(x, y, _)| egui::pos2(rect.left() + x, rect.top() + y))
+        };
+        for shape in &shapes {
+            let Some([head, tail]) = shape.segment else { continue };
+            let (Some(a), Some(b)) = (project(head), project(tail)) else {
+                continue;
+            };
+            painter.line_segment([a, b], egui::Stroke::new(2.0_f32, viewport::BONE_COLOR));
+        }
+        for shape in &shapes {
+            let Some(joint) = project(shape.joint) else { continue };
+            painter.circle(
+                joint,
+                4.0,
+                viewport::BONE_COLOR,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 40, 30)),
+            );
+        }
     }
 
     /// Vertex-level editing aid: a dot per vertex of each selected mesh,
@@ -10309,6 +10351,47 @@ mod tests {
     }
 
     /// The stroked segments of one colour a frame painted, with their widths.
+    #[test]
+    fn the_rig_overlay_draws_a_joint_per_bone_and_a_segment_per_link() {
+        let ctx = egui::Context::default();
+        let mut app = OpenForgeApp::with_gpu(None);
+        // The chain stands up the Y axis at the origin, in front of the
+        // default camera, so every bone projects onto the viewport.
+        app.rig_skeleton = Some(Skeleton::chain("bone", 3, Vec3::new(0.0, 1.0, 0.0)));
+        let shapes = paint_once(&ctx, &mut app, frame(0.0, egui::pos2(500.0, 350.0), None));
+        assert_eq!(
+            painted_strokes(&shapes, viewport::BONE_COLOR).len(),
+            2,
+            "one segment per bone past the root"
+        );
+        assert_eq!(
+            painted_circles(&shapes, viewport::BONE_COLOR).len(),
+            3,
+            "a joint per bone"
+        );
+
+        // Posing a bone moves where the overlay is drawn.
+        let before = painted_circles(&shapes, viewport::BONE_COLOR);
+        if let Some(skeleton) = app.rig_skeleton.as_mut() {
+            skeleton
+                .set_pose_rotation(1, Quat::from_rotation_z(0.7))
+                .unwrap();
+        }
+        let shapes = paint_once(&ctx, &mut app, frame(0.0, egui::pos2(500.0, 350.0), None));
+        let after = painted_circles(&shapes, viewport::BONE_COLOR);
+        assert_eq!(after.len(), before.len());
+        assert!(
+            after.iter().zip(&before).any(|(a, b)| (a.0 - b.0).length() > 1.0),
+            "the posed joints moved"
+        );
+
+        // No rig, nothing drawn (a stale overlay would outlive the rig).
+        app.rig_skeleton = None;
+        let shapes = paint_once(&ctx, &mut app, frame(0.0, egui::pos2(500.0, 350.0), None));
+        assert!(painted_strokes(&shapes, viewport::BONE_COLOR).is_empty());
+        assert!(painted_circles(&shapes, viewport::BONE_COLOR).is_empty());
+    }
+
     fn painted_strokes(
         shapes: &[egui::epaint::ClippedShape],
         color: egui::Color32,
@@ -10327,6 +10410,37 @@ mod tests {
                 egui::Shape::Vec(inner) => {
                     for s in inner {
                         walk(s, color, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, color, &mut out);
+        }
+        out
+    }
+
+    /// The filled circles a frame drew in `color`, as `(centre, radius)`.
+    fn painted_circles(
+        shapes: &[egui::epaint::ClippedShape],
+        color: egui::Color32,
+    ) -> Vec<(egui::Pos2, f32)> {
+        fn walk(
+            shape: &egui::Shape,
+            color: egui::Color32,
+            out: &mut Vec<(egui::Pos2, f32)>,
+        ) {
+            match shape {
+                egui::Shape::Circle(circle) => {
+                    if circle.fill == color {
+                        out.push((circle.center, circle.radius));
+                    }
+                }
+                egui::Shape::Vec(inner) => {
+                    for shape in inner {
+                        walk(shape, color, out);
                     }
                 }
                 _ => {}

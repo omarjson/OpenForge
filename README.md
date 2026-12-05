@@ -379,8 +379,8 @@ mostly application surface. Natural next steps:
   are in; what is left is baking auxiliary passes (object-space normals,
   ambient occlusion) and a bake on the GPU path.
 - A deeper rig: the bone chain, the pose, the weights (assign, blend, smooth
-  and a brush) are in; what is left is a bone hierarchy drawn in the viewport,
-  constraints and IK, and the weights on the GPU path.
+  and a brush) and the chain drawn in both viewports (joints and links) are in;
+  what is left is constraints and IK, and the weights on the GPU path.
 - The app's settings persist across runs now (the platform's config
   directory) — including the **workspace**: which panels were open (View ▸
   Outliner, Properties, UV Editor, Timeline) and how big the window was — and

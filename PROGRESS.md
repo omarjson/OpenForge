@@ -13,7 +13,7 @@ ENGINE
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
   Materials & textures                                 ████████████████░░░░  81%
   Animation (tracks, clips, playback, key editing, curve view) █████████████████░░░  86%
-  Rigging & skinning                                   ███████████████░░░░░  79%
+  Rigging & skinning                                   ████████████████░░░░  82%
   UV math (project, unwrap, pack, edits)               ██████████████████░░  94%
 
 APPLICATION SURFACE
@@ -27,8 +27,8 @@ APPLICATION SURFACE
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  80%
 
-Measured from the repo: 13 crates · 845 test fns · 51,353 lines of Rust
-Exact mean of the curated area scores: 80.5% (sum 1288 over 16 areas)
+Measured from the repo: 13 crates · 847 test fns · 51,534 lines of Rust
+Exact mean of the curated area scores: 80.6% (sum 1291 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 
