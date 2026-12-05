@@ -18,7 +18,10 @@
 //!   shading helpers for the viewport preview.
 //! - [`maps::MapTexels`] — what the maps contribute at one sample point, the
 //!   same identity values the GPU path gets from its reserved white layer.
+//! - [`bake::bake_mesh`] — shading flattened into a mesh's UV layout: the
+//!   material's maps and the viewport shading, written into a new texture.
 
+pub mod bake;
 pub mod error;
 pub mod library;
 pub mod maps;
@@ -26,6 +29,7 @@ pub mod material;
 pub mod shading;
 pub mod texture;
 
+pub use bake::{bake_mesh, BakeOptions};
 pub use error::MaterialError;
 pub use library::MaterialLibrary;
 pub use maps::{apply_normal_map, tangent_frame, MapTexels};

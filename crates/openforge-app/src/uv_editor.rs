@@ -239,6 +239,8 @@ pub struct UvEditor {
     pub preserve_scale: bool,
     /// Crease angle (degrees) the Unwrap button cuts charts at.
     pub seam_angle: f32,
+    /// Texels per side the Bake button writes.
+    pub bake_size: u32,
     /// Scale factor applied to the selection by the transform button.
     pub scale: f32,
     /// Rotation in degrees applied to the selection by the transform button.
@@ -258,6 +260,7 @@ impl Default for UvEditor {
             grid: 2,
             preserve_scale: false,
             seam_angle: 45.0,
+            bake_size: 256,
             scale: 1.0,
             rotate_deg: 0.0,
             snap: false,

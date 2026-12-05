@@ -7566,6 +7566,27 @@ impl OpenForgeApp {
         });
 
         ui.horizontal(|ui| {
+            ui.label("Bake:");
+            ui.add(
+                egui::DragValue::new(&mut self.uv.bake_size)
+                    .range(16..=4096)
+                    .suffix(" px"),
+            )
+            .on_hover_text("Texels per side of the baked texture");
+            if ui
+                .add_enabled(has_faces && has_uvs, egui::Button::new("Bake Material"))
+                .on_hover_text(
+                    "Flatten the current material's shading into this mesh's UV layout, then \
+                     use the baked texture as its base-colour map",
+                )
+                .clicked()
+            {
+                let size = self.uv.bake_size;
+                self.bake_material(id, size);
+            }
+        });
+
+        ui.horizontal(|ui| {
             ui.label("Edit:");
             if ui.add_enabled(has_uvs, egui::Button::new("Normalize")).clicked() {
                 self.uv_apply(id, "UV Normalize", |m| m.uv_normalize());
@@ -7896,6 +7917,51 @@ impl OpenForgeApp {
         } else {
             "That node has no mesh.".to_string()
         };
+    }
+
+    /// Flatten the current material's shading into the mesh's UV layout and
+    /// make the result the material's base-colour map.
+    ///
+    /// The bake reads the material as it is and writes a texture in the
+    /// layout the UVs already use; the new texture is appended to the library
+    /// and pointed at by the material's diffuse map, so the model shows what
+    /// was baked. Library edits are not undo snapshots (the same rule every
+    /// other material edit follows), so this does not push an undo entry.
+    fn bake_material(&mut self, id: NodeId, size: u32) {
+        let Some(mesh) = self.scene.get(id).ok().and_then(|n| n.mesh()).cloned() else {
+            self.status = "That node has no mesh.".to_string();
+            return;
+        };
+        if mesh.faces.is_empty() {
+            self.status = "That mesh has no faces to bake.".to_string();
+            return;
+        }
+        let index = self.current_material;
+        let material = self.materials.resolve(index as u32).clone();
+        let size = size.clamp(16, 4096);
+        let opts = openforge_materials::BakeOptions {
+            size,
+            shading: self.settings.shading_mode,
+            shade: self.settings.shade_options(),
+            ..openforge_materials::BakeOptions::default()
+        };
+        let texture = openforge_materials::bake_mesh(
+            &mesh,
+            &material,
+            &self.materials,
+            format!("Baked {}", material.name),
+            &opts,
+        );
+        let texture_index = self.materials.add_texture(texture);
+        if let Some(slot) = self.materials.materials.get_mut(index) {
+            slot.diffuse_map = Some(texture_index);
+        }
+        self.dirty = true;
+        self.status = format!(
+            "Baked {} face(s) into texture {texture_index} ({size} px), now `{}`'s base colour.",
+            mesh.face_count(),
+            material.name
+        );
     }
 
     /// Scale then rotate the selected UVs about their centre, as one undo entry.
@@ -12958,6 +13024,68 @@ mod tests {
             mesh.faces.iter().any(|f| f.material == 1),
             "and the second's moved past it"
         );
+    }
+
+    #[test]
+    fn the_bake_button_turns_the_current_material_into_a_texture_in_the_layout() {
+        let mut mesh = Mesh::new();
+        for p in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ] {
+            mesh.add_vertex(p);
+        }
+        mesh.add_face(&[0, 1, 2, 3]);
+        mesh.uvs = vec![
+            Vec2::ZERO,
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        for (i, uv) in [0u32, 1, 2, 3].into_iter().enumerate() {
+            mesh.faces[0].corners[i].uv = uv;
+        }
+
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let id = app.scene.create_mesh("Quad", mesh);
+        app.selection.select_node(id);
+        app.materials.materials[0].diffuse = glam::Vec4::ONE;
+
+        let before = app.materials.texture_count();
+        app.bake_material(id, 32);
+        assert_eq!(app.materials.texture_count(), before + 1, "the bake is a new texture");
+        let texture = &app.materials.textures[before];
+        assert_eq!(texture.name, "Baked Default");
+        assert_eq!((texture.width, texture.height), (32, 32));
+        assert_eq!(
+            app.materials.resolve(0).diffuse_map,
+            Some(before),
+            "the material now wears its own bake"
+        );
+        assert_eq!(
+            app.status,
+            format!(
+                "Baked 1 face(s) into texture {before} (32 px), now `Default`'s base colour."
+            )
+        );
+        assert!(app.dirty);
+        // The quad covers the whole layout, so every texel is written and
+        // opaque; the lighting varies across the surface.
+        assert!(texture.pixels.chunks_exact(4).all(|p| p[3] == 255));
+
+        // The size is clamped to something a texture can actually be.
+        app.bake_material(id, 4);
+        assert_eq!(app.materials.textures[before + 1].width, 16);
+
+        // A node with no mesh is refused rather than panicking.
+        let empty = app.scene.create_group("Empty");
+        app.selection.select_node(empty);
+        app.bake_material(empty, 32);
+        assert_eq!(app.status, "That node has no mesh.");
+        assert_eq!(app.materials.texture_count(), before + 2);
     }
 
     #[test]
