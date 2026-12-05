@@ -1,6 +1,6 @@
 //! A bone hierarchy with a bind (rest) pose and an editable animated pose.
 
-use crate::bone::{Bone, LocalTransform};
+use crate::bone::{Bone, JointLimit, LocalTransform};
 use crate::error::RigError;
 use glam::{Mat4, Quat, Vec3};
 
@@ -105,11 +105,12 @@ impl Skeleton {
 
     /// Replace the bone's current-pose local transform.
     pub fn set_pose_local(&mut self, index: usize, transform: LocalTransform) -> Result<(), RigError> {
-        let slot = self
-            .pose
-            .get_mut(index)
-            .ok_or(RigError::InvalidBone { index, count: self.bones.len() })?;
-        *slot = transform;
+        // Through the rotation setter, so a pose loaded from a file is held by
+        // the same joint limits a live pose is.
+        self.set_pose_rotation(index, transform.rotation)?;
+        let slot = self.pose_slot(index)?;
+        slot.translation = transform.translation;
+        slot.scale = transform.scale;
         Ok(())
     }
 
@@ -122,8 +123,42 @@ impl Skeleton {
 
     /// Set the bone's current-pose local rotation.
     pub fn set_pose_rotation(&mut self, index: usize, rotation: Quat) -> Result<(), RigError> {
+        let (rest, limit) = {
+            let bone = self.bones.get(index).ok_or(RigError::InvalidBone {
+                index,
+                count: self.bones.len(),
+            })?;
+            (bone.transform.rotation, bone.limit)
+        };
         let slot = self.pose_slot(index)?;
-        slot.rotation = rotation;
+        slot.rotation = match limit {
+            Some(limit) => limit.apply(rest, rotation),
+            None => rotation,
+        };
+        Ok(())
+    }
+
+    /// Set (or clear, with `None`) a bone's hinge limit.
+    ///
+    /// A pose already outside the new limit is brought inside it, so the rig
+    /// never rests in a state its own limits forbid.
+    pub fn set_bone_limit(
+        &mut self,
+        index: usize,
+        limit: Option<JointLimit>,
+    ) -> Result<(), RigError> {
+        let count = self.bones.len();
+        let bone = self
+            .bones
+            .get_mut(index)
+            .ok_or(RigError::InvalidBone { index, count })?;
+        bone.limit = limit.map(JointLimit::clamped);
+        let rest = bone.transform.rotation;
+        let limit = bone.limit;
+        let pose = self.pose[index].rotation;
+        if let Some(limit) = limit {
+            self.pose[index].rotation = limit.apply(rest, pose);
+        }
         Ok(())
     }
 
@@ -251,6 +286,42 @@ mod tests {
             Err(RigError::InvalidParent { child: 1, parent: 1 })
         ));
         assert_eq!(sk.len(), 1);
+    }
+
+    #[test]
+    fn a_pose_set_past_a_joint_limit_stays_inside_it() {
+        use crate::bone::JointLimit;
+
+        let mut sk = Skeleton::new();
+        let limited = Bone::new("root", None).with_limit(JointLimit::new(Vec3::Z, -30.0, 45.0));
+        sk.add_bone(limited).unwrap();
+        let limit = sk.bones()[0].limit.unwrap();
+
+        sk.set_pose_rotation(0, Quat::from_rotation_z(90f32.to_radians()))
+            .unwrap();
+        let pose = sk.pose_local(0).unwrap().rotation;
+        assert!((limit.swing_degrees(Quat::IDENTITY, pose) - 45.0).abs() < 1e-3);
+
+        sk.set_pose_rotation(0, Quat::from_rotation_z(-90f32.to_radians()))
+            .unwrap();
+        let pose = sk.pose_local(0).unwrap().rotation;
+        assert!((limit.swing_degrees(Quat::IDENTITY, pose) + 30.0).abs() < 1e-3);
+
+        // An allowed pose passes through untouched, and reset is the rest
+        // pose again (which no limit can exclude).
+        let allowed = Quat::from_rotation_z(20f32.to_radians());
+        sk.set_pose_rotation(0, allowed).unwrap();
+        assert!(sk.pose_local(0).unwrap().rotation.abs_diff_eq(allowed, 1e-5));
+        sk.reset_pose();
+        assert_eq!(sk.pose_local(0).unwrap().rotation, Quat::IDENTITY);
+
+        // Tightening a limit pulls an out-of-range pose in with it.
+        sk.set_pose_rotation(0, Quat::from_rotation_z(40f32.to_radians()))
+            .unwrap();
+        sk.set_bone_limit(0, Some(JointLimit::new(Vec3::Z, -5.0, 5.0)))
+            .unwrap();
+        let pose = sk.pose_local(0).unwrap().rotation;
+        assert!((limit.swing_degrees(Quat::IDENTITY, pose) - 5.0).abs() < 1e-3);
     }
 
     #[test]

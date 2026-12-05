@@ -381,8 +381,9 @@ mostly application surface. Natural next steps:
 - A deeper rig: the bone chain, the pose, the weights (assign, blend, smooth
   and a brush), the chain drawn in both viewports (joints and links) and an IK
   solve that swings a chain to a point — including points inside its reach that
-  a straight chain would otherwise stall on — are in; what is left is joint
-  limits and constraints, and the weights on the GPU path.
+  a straight chain would otherwise stall on — and hinge limits on each joint
+  (the slider, the project file and IK all obey them) are in; what is left is
+  constraints, and the weights on the GPU path.
 - The app's settings persist across runs now (the platform's config
   directory) — including the **workspace**: which panels were open (View ▸
   Outliner, Properties, UV Editor, Timeline) and how big the window was — and

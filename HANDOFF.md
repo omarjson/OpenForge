@@ -42,7 +42,7 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 - CI: `gh run list --repo omarjson/OpenForge`; each run is ~3–5 min across 7
   jobs. Watch with `gh run watch <id> --repo omarjson/OpenForge --exit-status`.
 
-## 4. Repo layout — 13 crates (853 `#[test]` fns; 856 tests pass, 2 doc-tests ignored)
+## 4. Repo layout — 13 crates (859 `#[test]` fns; 862 tests pass, 2 doc-tests ignored)
 
 | Crate | Tests | Purpose |
 |-------|-------|---------|
@@ -55,7 +55,7 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 | `openforge-algorithms` | 24 | Primitives, Catmull-Clark, Perlin/fBm noise, L-systems. |
 | `openforge-uv` | 75 | Planar/cylindrical/spherical/box projections, unwrap, pack, **UV islands by continuity with per-island atlas packing** (`islands.rs`), per-selection affine edits for the UV editor, island-scale edits (`edit.rs`): **weld** pulls UVs to their cluster average (the island walk reads positions, so a weld makes two patches one), **split** gives selected faces private copies of corners they share outside the set, **mirror** reflects a selection about its own bounds — and **a real unwrap** (`lscm.rs`): charts cut at a seam angle plus the mesh's marked seams, corners welded into UV vertices only across non-cut edges (so a seam really opens), each chart flattened by a least-squares conformal map (Jacobi-preconditioned conjugate gradients, two pinned vertices) and laid out in its own atlas cell. |
 | `openforge-boolean` | 23 | BSP CSG: union/subtract/intersect, watertight output, volume/watertight checks — **run in normalized `f64` space, so the tolerances are relative to the model and the same geometry gives the same answer at any scale (#40)**, with the result's shared vertices welded by tolerance rather than by a rounding grid, slivers kept rather than dropped (dropping them left holes in every boolean over curved solids), and the T-junction pass fed by a grid instead of a quadratic walk. |
-| `openforge-rig` | 34 | Skeletal rigging + linear-blend skinning: bones, hierarchy, bind/pose, `SkinWeights` (with the weight *editing* maths: `assign`, `blend`, `smooth`), `skin_mesh` — and **inverse kinematics** (`ik.rs`): `solve_ccd` turns a chain's joints about the world axes that swing its tip toward a target (rotations only, so link lengths are exact), stopping at a tolerance or when a pass can no longer turn anything, and reports `iterations`/`error`/`reached`. A straight chain that can turn nothing but has a target inside its reach is kicked off the line (near-tip joint, then root, up to `MAX_NUDGES`) so the bent solution is found. |
+| `openforge-rig` | 38 | Skeletal rigging + linear-blend skinning: bones, hierarchy, bind/pose, `SkinWeights` (with the weight *editing* maths: `assign`, `blend`, `smooth`), `skin_mesh` — **joint limits** (`JointLimit`: a hinge about one local axis, clamped inside `Skeleton::set_pose_rotation`/`set_pose_local`/`set_bone_limit` so no pose, UI slider or IK solve can fold past it) — and **inverse kinematics** (`ik.rs`): `solve_ccd` turns a chain's joints about the world axes that swing its tip toward a target (rotations only, so link lengths are exact), stopping at a tolerance, at a joint limit, or when a pass can no longer turn anything, and reports `iterations`/`error`/`reached`. A straight chain that can turn nothing but has a target inside its reach is kicked off the line (near-tip joint, then root) so the bent solution is found. |
 | `openforge-plugin` | 18 | The plugin host: a service registry, a tool registry (factories, not shared instances) and a format-filter registry that dispatches import/export on an extension. The engine's own tools and formats are ordinary plugins registered here. |
 | `openforge-project` | 16 | The project file: one versioned JSON document holding the scene (nodes listed parents-first, every reference a position in that list — ids never reach the file), the material library (textures as base64 RGBA8; each material's four maps as optional fields, so a file written before one existed still loads), the animation clips and — since version 2 — the skinned rig (skeleton with both poses, weights, bind positions, driven node; version-1 files still load, without a rig). It has its own document structs and a bridge to the engine types, rebuilds the rig through the rig crate's own API (parents-first, validated weights), and every refusal says what it found: not JSON, not ours, too new, or malformed. |
 | `openforge-app` | 302 (bin) | eframe/egui GUI. `app.rs` (~10700 lines) + `gizmo.rs` (screen-space transform gizmo: **axis arms, one grab handle per coordinate plane and a centre handle that moves or scales in the plane facing the camera**, in **three axis modes — World, the selection's own axes (Local) or the screen's (Screen) — with a placeable pivot the whole selection turns and scales about**, with the one `Layout` driving both the hit-test and the paint) + `snap.rs` (snapping settings + pure snap maths, confined per handle to the axes it can move) + `viewport.rs` (CPU painter + picking, edge picking included, + the rectangle projection fallback; the `Camera` is either the free orbit camera or one of the six **axis-aligned orthographic views** — `ViewKind` carries the angle pair, the up vector and the label, and picking, the grid and the gizmo all read the same `view_proj`) + `gpu_viewport.rs` (wgpu bridge + GPU pick mapping, click and rectangle) + `uv_editor.rs` (UV panel, texture background, island selection, weld/split/mirror tools, 0.05 grid snap for drags) + `file_options.rs` (the up-axis/scale maths behind the import and export options dialogs) + `settings.rs` (the Preferences state the frame itself reads: theme, ground grid, camera speeds, the recent-projects list, the shortcut table — and the settings file: a small JSON document in the platform's config directory, loaded only by the real constructor, written when the Preferences window closes and quietly when the recent list changes) + its project block (File ▸ Open/Save/Save As over `openforge-project`; `current_file` is the remembered document path, which the status bar shows; the live rig rides the save and comes back through undo's rig snapshot; the title carries the document's name and a star while `modified` holds unsaved edits, File ▸ Open Recent lists the recent projects and the unsaved-changes guard holds New, a chosen project file and Quit — the window's own X included — until the edits are answered). The Select menu, toolbar row and hotkeys drive `core::subselect` (all/none/invert, grow/shrink, edge loop/ring) — and the toolbar's tool list and the Q/W/E/R hotkeys **walk the plugin host's tool registry** rather than a hard-wired four; hide/isolate/unhide and the outliner's visibility box are undoable scene edits, **Select Through** (`occluding_picks`) is the one gate deciding whether a pick asks the ID pass or the projection, import/export (menu, dialogs, drops) all go through the plugin filter registry with the format named in every status — and the pickers ask for the file's up-axis and scale in an options dialog before anything touches disk — the **Timeline** plays `openforge-animation` clips over the scene (spin clips, Space, scrub) and its **key row** draws a diamond per key time — click to scrub, drag to retime the column, **Key**/**Delete Key** record and remove, and **Clip time** shifts, stretches and trims the whole clip, and a **curve strip** plots one position/rotation/scale channel of the selected node across the clip (its keys ticked along the bottom, the playhead marked, a click or drag scrubs) — with clips riding the same undo stack as the scene, the **Rig row** builds a bone chain, poses it and **assigns/blends/smooths** the skin weights over the vertex selection — both viewports draw the rig's own joints and links in mint (`viewport::bone_shapes` is the pure mapping of a pose to those points) — (the rig rides the undo snapshot too), the **Game menu** tags LOD levels, **generates cluster-decimated LOD 1–3 copies**, places dummies and reports the triangle budget (`LodReport`), the **Plugins panel** enables/disables each built-in and says what it brings (a disable rebuilds the host from the rest), and the **materials panel** edits the library's textures (import, checker presets) and materials — one row per map kind with its texture combo and a thumbnail of what it holds. View ▸ Viewport lists the seven projections (the current one ticked, 0–6 on the digits, the corner label naming what shows), and the **Properties panel** edits a single node's transform as three rows of numbers — translation, XYZ Euler degrees and per-axis scale — one undo entry per edit named for what moved. |
@@ -397,9 +397,9 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 ## 7. Current state & what's next
 
 **State:** every commit since baseline `2a201c8` is landed on `main`. Full
-workspace builds with **0 warnings**, **856 tests pass** (853 `#[test]`
+workspace builds with **0 warnings**, **862 tests pass** (859 `#[test]`
 functions plus 3 doc-tests, 2 more ignored), CI green on all 3 platforms.
-Sixty-six work-streams are done — the engine layer from the **wgpu
+Sixty-seven work-streams are done — the engine layer from the **wgpu
 viewport** (#1) through **textures end to end** (#11), then the application
 surface from **sub-object picking that matches the drawn frame** (#12)
 through **gizmo axes modes and a placed pivot** (#39), **boolean CSG that
@@ -417,6 +417,33 @@ plus a progress report:
   because parity has no machine-checkable definition. Run it after every
   work-stream and re-score the area you touched.
 
+- **Joint limits (#67).** A bone can carry a `JointLimit` — a hinge about one
+  local axis with a min/max swing in degrees, canonicalized on construction
+  (axis normalized, ends swapped, angles finite and within ±180°). Limits live
+  on the skeleton, not in the solver, so every pose path is held by them:
+  `Skeleton::set_pose_rotation` (which the angle slider and IK use) clamps the
+  limited swing and keeps the rest of the rotation, `set_pose_local` (the file
+  loader) goes through the same setter, and `set_bone_limit` pulls an
+  already-out-of-range pose back in. They save with the project (an optional,
+  defaulted `limit` on each document bone, so older files still load and
+  unlimited bones write nothing) and undo with the rig. The rig panel gains a
+  `Limit` checkbox with the from/to degrees about X — the axis its angle
+  slider turns — as one undo step per change. IK cannot fold past a limit:
+  `turn_joint` reports whether the joint actually took its turn, so a chain
+  held still counts as a stall and the solver stops at the limits instead of
+  iterating against them. That review also tightened #66: the two kicks are a
+  small ordered list (near-tip joint, then root) instead of a counter plus
+  branch, the always-3° nudge no longer takes an angle argument, and one
+  duplicate angle guard went away. **6 tests**: 2 in `bone.rs`
+  (canonicalization; only the hinge is cut, the off-axis twist survives), 1 in
+  `skeleton.rs` (an over-rotated pose is clamped both ways, allowed poses and
+  reset pass through, tightening pulls the pose in), 1 in `ik.rs` (a ±5° elbow
+  holds a straight chain short of a target at 1.6 of its 2.0 reach with links
+  still exactly one unit; widened to ±90° the same solve reaches), 1 in
+  `openforge-project` (limits round-trip, unlimited bones write no key, a file
+  whose pose sits outside its limit opens clamped) and 1 in the app (setting a
+  limit is one undo step, IK leaves the elbow inside it, undo keeps then clears
+  it).
 - **Escaping the IK straight-chain stall (#66).** A chain that points straight
   at a target it is too long for cannot turn a single joint — every joint sees
   the target on its own line — so #65's solver reported a stall even when the
@@ -425,7 +452,7 @@ plus a progress report:
   the solver now kicks the joint nearest the tip about 3° sideways and keeps
   solving. That kick alone is not always enough: a chain whose shoulder still
   points at the target slides straight back to the line, so the second kick
-  (up to `MAX_NUDGES = 2`) turns the root and takes every joint off it. A
+  (two kicks at most) turns the root and takes every joint off it. A
   target further out than the chain can reach, and a single link that cannot
   bend, are left alone — there is nothing to find. **1 test** (with its
   beyond-reach control): a straight three-bone chain aiming at 1.6 of its 2.0

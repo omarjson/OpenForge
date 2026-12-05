@@ -34,7 +34,7 @@ use openforge_plugin::{builtin_plugins, PluginHost};
 use openforge_project::{Project, ProjectRig};
 use openforge_render::{FaceShading, FrameStats, NodeMaterials, PickElement, TextureLayer};
 use openforge_rig::ik::{solve_ccd, IkSettings};
-use openforge_rig::{skin_positions, Bone, LocalTransform, Quat, Skeleton, SkinWeights};
+use openforge_rig::{skin_positions, Bone, JointLimit, LocalTransform, Quat, Skeleton, SkinWeights};
 use openforge_uv::UvOps;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -368,6 +368,10 @@ pub struct OpenForgeApp {
     rig_node: Option<NodeId>,
     rig_bone: usize,
     rig_angle: f32,
+    /// The hinge range the rig panel shows and edits, in degrees about X —
+    /// the axis the angle slider turns about.
+    rig_limit_min: f32,
+    rig_limit_max: f32,
     /// Where the IK solve swings the active bone's chain to.
     ik_target: Vec3,
     rig_bones: usize,
@@ -546,6 +550,8 @@ impl OpenForgeApp {
             brush_before: None,
             rig_bone: 0,
             rig_angle: 0.0,
+            rig_limit_min: -90.0,
+            rig_limit_max: 90.0,
             ik_target: Vec3::new(1.0, 1.0, 0.0),
             rig_bones: 4,
             rig_weight: 0.5,
@@ -1268,6 +1274,33 @@ impl OpenForgeApp {
             solution.iterations,
             if solution.reached { " (reached)" } else { " (out of reach)" }
         );
+    }
+
+    /// Set (or clear, with `None`) the active bone's hinge limit.
+    ///
+    /// The limit is stored on the bone — saved with the project and undone with
+    /// the rest of the rig — and every pose set afterwards, including an IK
+    /// solve, is held inside it.
+    fn rig_set_limit(&mut self, limit: Option<JointLimit>) {
+        let bone = self.rig_bone;
+        let mut applied = false;
+        self.with_edit("Joint Limit", |app| {
+            if let Some(sk) = app.rig_skeleton.as_mut() {
+                applied = sk.set_bone_limit(bone, limit).is_ok();
+            }
+            if applied {
+                app.rig_reskin();
+            }
+        });
+        if applied {
+            self.status = match limit {
+                Some(limit) => format!(
+                    "Bone {bone} limited to {:.0}°..{:.0}° about X.",
+                    limit.min_degrees, limit.max_degrees
+                ),
+                None => format!("Bone {bone} joint limit cleared."),
+            };
+        }
     }
 
     /// Return the rig (and its mesh) to the rest pose.
@@ -4826,6 +4859,67 @@ impl OpenForgeApp {
                     if posed {
                         self.rig_apply_pose();
                     }
+                    // Hinge limit about the slider's axis: the angle slider and
+                    // the IK solve both stay inside it.
+                    let current = self
+                        .rig_skeleton
+                        .as_ref()
+                        .and_then(|sk| sk.bones().get(self.rig_bone))
+                        .and_then(|bone| bone.limit);
+                    if let Some(limit) = current {
+                        self.rig_limit_min = limit.min_degrees;
+                        self.rig_limit_max = limit.max_degrees;
+                    }
+                    let mut limited = current.is_some();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut limited, "Limit")
+                            .on_hover_text(
+                                "Hold this bone's swing about X inside a range; IK cannot \
+                                 fold past it",
+                            )
+                            .changed()
+                        {
+                            let limit = if limited {
+                                Some(JointLimit::new(
+                                    Vec3::X,
+                                    self.rig_limit_min,
+                                    self.rig_limit_max,
+                                ))
+                            } else {
+                                None
+                            };
+                            self.rig_set_limit(limit);
+                        }
+                        if limited {
+                            let mut min = self.rig_limit_min;
+                            let mut max = self.rig_limit_max;
+                            let changed = ui
+                                .add(
+                                    egui::DragValue::new(&mut min)
+                                        .range(-180.0..=180.0)
+                                        .speed(0.5)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                                | ui.add(
+                                    egui::DragValue::new(&mut max)
+                                        .range(-180.0..=180.0)
+                                        .speed(0.5)
+                                        .suffix("°"),
+                                )
+                                .changed();
+                            if changed {
+                                self.rig_limit_min = min.min(max);
+                                self.rig_limit_max = min.max(max);
+                                self.rig_set_limit(Some(JointLimit::new(
+                                    Vec3::X,
+                                    self.rig_limit_min,
+                                    self.rig_limit_max,
+                                )));
+                            }
+                        }
+                    });
                     if ui
                         .button("Reset")
                         .on_hover_text("Return the rig to its rest pose")
@@ -10512,6 +10606,71 @@ mod tests {
             .zip(&app.rig_bind)
             .all(|(now, bind)| now.distance(*bind) < 1e-4);
         assert!(back_home, "the mesh came back with the undo");
+    }
+
+    #[test]
+    fn a_joint_limit_is_one_edit_and_holds_an_ik_solve_back() {
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.scene = Scene::new();
+        let mut mesh = Mesh::new();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            mesh.add_vertex(Vec3::new(x, y, 0.0));
+        }
+        mesh.add_face(&[0, 1, 2, 3]);
+        let id = app.scene.create_mesh("Tall", mesh);
+        app.selection.select_node(id);
+        app.rig_bones = 3;
+        app.rig_create();
+        assert!(app.rig_skeleton.is_some(), "{}", app.status);
+
+        // A tight elbow hinge in the plane the chain bends in.
+        app.rig_bone = 1;
+        let limit = JointLimit::new(Vec3::Z, -5.0, 5.0);
+        app.rig_set_limit(Some(limit));
+        assert!(app.status.contains("limited"), "{}", app.status);
+        assert_eq!(
+            app.rig_skeleton.as_ref().unwrap().bones()[1].limit,
+            Some(limit)
+        );
+        assert!(app.undo.can_undo(), "a limit is one undo step");
+
+        // Solve the whole chain (the tip is the third bone's joint) to a point
+        // well inside its reach: the elbow would have to fold far more than
+        // 5° to get there, and must not, whatever the solver does manage.
+        app.rig_bone = 2;
+        app.ik_target = Vec3::new(0.35, 0.35, 0.0);
+        app.rig_solve_ik();
+        assert!(app.status.starts_with("IK: "), "{}", app.status);
+        let skeleton = app.rig_skeleton.as_ref().unwrap();
+        let swing = limit.swing_degrees(
+            Quat::IDENTITY,
+            skeleton.pose_local(1).unwrap().rotation,
+        );
+        assert!(
+            (-5.0 - 1e-3..=5.0 + 1e-3).contains(&swing),
+            "elbow swung {swing}° past its limit"
+        );
+        // Rotations only still holds: the links kept their length.
+        let at = |index: usize| {
+            skeleton
+                .world_matrix(index)
+                .unwrap()
+                .transform_point3(Vec3::ZERO)
+        };
+        assert!((at(0).distance(at(1)) - 0.5).abs() < 1e-4);
+        assert!((at(1).distance(at(2)) - 0.5).abs() < 1e-4);
+
+        // Undo the solve (the limit stays), then the limit itself.
+        app.undo_edit();
+        assert!(app
+            .rig_skeleton
+            .as_ref()
+            .unwrap()
+            .bones()[1]
+            .limit
+            .is_some());
+        app.undo_edit();
+        assert!(app.rig_skeleton.as_ref().unwrap().bones()[1].limit.is_none());
     }
 
     #[test]

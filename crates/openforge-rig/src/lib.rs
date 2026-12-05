@@ -25,7 +25,7 @@ pub mod ik;
 pub mod skeleton;
 pub mod skin;
 
-pub use bone::{Bone, LocalTransform};
+pub use bone::{Bone, JointLimit, LocalTransform};
 pub use error::RigError;
 pub use ik::{solve_ccd, IkSettings, IkSolution};
 pub use skeleton::Skeleton;

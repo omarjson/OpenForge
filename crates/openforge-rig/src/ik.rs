@@ -13,6 +13,11 @@
 //! the target is inside the chain's reach, the solver nudges the joint nearest
 //! the tip a few degrees sideways and keeps going, so that bent solution is
 //! found instead of reported as a stall.
+//!
+//! Every turn goes through [`Skeleton::set_pose_rotation`], so a bone's joint
+//! limit holds it back: a joint that takes none of its requested turn counts as
+//! not having moved, and the solver stops against the limits rather than
+//! iterating against them.
 
 use glam::{Mat3, Quat, Vec3};
 
@@ -112,7 +117,16 @@ pub fn solve_ccd(
 
     let mut error = tip_error(skeleton, tip, target);
     let mut iterations = 0;
-    let mut nudges = 0;
+    // The kicks that break a straight-chain fixed point, in order: the joint
+    // nearest the tip bends only the last link, which is enough when the stall
+    // is slightly off-axis; a chain whose shoulder still points at the target
+    // slides back onto that line, so the root follows and takes every joint off
+    // it. A chain of one or two bones cannot bend at all.
+    let mut kicks: Vec<usize> = Vec::new();
+    if chain.len() >= 3 {
+        kicks.push(chain[chain.len() - 2]);
+        kicks.push(chain[0]);
+    }
     while iterations < settings.iterations && error > settings.tolerance {
         // From the joint nearest the tip back to the chain's root: swinging a
         // near joint moves the whole end of the chain the most.
@@ -123,30 +137,19 @@ pub fn solve_ccd(
         error = tip_error(skeleton, tip, target);
         iterations += 1;
         if !moved {
-            // A pass where no joint could turn is the straight-chain fixed
-            // point: every joint sees the target on its own line. If the
-            // target is inside the chain's reach a bent solution exists, so
-            // kick the chain off the line and keep solving. Out of reach (or
-            // a single link, which cannot bend) there is nothing to find, and
-            // more passes would repeat the same answer.
-            if nudges >= MAX_NUDGES || chain.len() < 3 || !target_inside_reach(skeleton, chain, target)
-            {
+            // A pass where no joint could turn is a fixed point: every joint
+            // sees the target on its own line, or a joint limit is holding the
+            // chain still. If the target is inside the chain's reach a bent
+            // solution may exist, so kick the chain off the line and keep
+            // solving; with no kicks left (or a target out of reach) there is
+            // nothing to find and more passes would repeat the same answer.
+            if kicks.is_empty() || !target_inside_reach(skeleton, chain, target) {
                 break;
             }
-            // The joint nearest the tip bends only the last link and keeps
-            // the rest where it is — enough for a chain that stalled slightly
-            // off-axis. A chain whose shoulder still points straight at the
-            // target slides back onto that line, so the second kick turns the
-            // root instead and takes every joint off it.
-            let pivot = if nudges == 0 {
-                chain[chain.len() - 2]
-            } else {
-                chain[0]
-            };
-            if !nudge_chain(skeleton, pivot, target, NUDGE_RADIANS)? {
+            let pivot = kicks.remove(0);
+            if !nudge_chain(skeleton, pivot, target)? {
                 break;
             }
-            nudges += 1;
             error = tip_error(skeleton, tip, target);
         }
     }
@@ -165,11 +168,6 @@ fn tip_error(skeleton: &Skeleton, tip: usize, target: Vec3) -> f32 {
         .map(|matrix| matrix.transform_point3(Vec3::ZERO).distance(target))
         .unwrap_or(f32::INFINITY)
 }
-
-/// Most sideways nudges [`solve_ccd`] will spend breaking a straight-chain
-/// fixed point before it gives up: first the joint nearest the tip, then the
-/// chain's root.
-pub const MAX_NUDGES: usize = 2;
 
 /// How far one nudge turns a joint, in radians (about 3°).
 const NUDGE_RADIANS: f32 = 0.05;
@@ -204,11 +202,7 @@ fn turn_joint_toward(
         // is no preferred axis to turn about).
         return Ok(false);
     }
-    let angle = to_tip.angle_between(to_target);
-    if !angle.is_finite() || angle < 1e-6 {
-        return Ok(false);
-    }
-    turn_joint(skeleton, joint, axis, angle)
+    turn_joint(skeleton, joint, axis, to_tip.angle_between(to_target))
 }
 
 /// Turn a joint about a world axis by `angle` radians.
@@ -236,9 +230,15 @@ fn turn_joint(
         .map(|matrix| Quat::from_mat3(&Mat3::from_mat4(matrix)))
         .unwrap_or(Quat::IDENTITY);
     let local = skeleton.pose_local(joint)?.rotation;
-    let rotated = parent_rotation.inverse() * turn * parent_rotation * local;
-    skeleton.set_pose_rotation(joint, rotated.normalize())?;
-    Ok(true)
+    let requested = (parent_rotation.inverse() * turn * parent_rotation * local).normalize();
+    skeleton.set_pose_rotation(joint, requested)?;
+    // A joint held back by its limit may take none of the turn; that is a
+    // stalled pass, not a turn.
+    let applied = skeleton.pose_local(joint)?.rotation;
+    // The threshold is loose because f32 dot products of equal quaternions
+    // land a hair under one; a limit that cuts less than a quarter degree is
+    // no different from taking the turn.
+    Ok(applied.dot(requested).abs() > 1.0 - 1e-5)
 }
 
 /// Whether `target` lies strictly inside the sphere the chain's own link
@@ -267,18 +267,13 @@ fn target_inside_reach(skeleton: &Skeleton, chain: &[usize], target: Vec3) -> bo
 }
 
 /// Bend the chain off the straight line through the target: turn `pivot` by
-/// `angle` radians about an axis perpendicular to the direction it has to
+/// a few degrees about an axis perpendicular to the direction it has to
 /// reach.
 ///
 /// CCD's fixed point has the tip, the target and every joint collinear, so any
 /// perpendicular axis turns the tip off that line and gives the next passes
 /// something to fold.
-fn nudge_chain(
-    skeleton: &mut Skeleton,
-    pivot: usize,
-    target: Vec3,
-    angle: f32,
-) -> Result<bool, RigError> {
+fn nudge_chain(skeleton: &mut Skeleton, pivot: usize, target: Vec3) -> Result<bool, RigError> {
     let Ok(world) = skeleton.world_matrix(pivot) else {
         return Ok(false);
     };
@@ -294,7 +289,7 @@ fn nudge_chain(
     if axis.length_squared() < 1e-12 {
         return Ok(false);
     }
-    turn_joint(skeleton, pivot, axis, angle)
+    turn_joint(skeleton, pivot, axis, NUDGE_RADIANS)
 }
 
 #[cfg(test)]
@@ -376,7 +371,7 @@ mod tests {
         .unwrap();
         assert!(
             solution.reached,
-            "error {} after {} passes (nudges are capped at {MAX_NUDGES})",
+            "error {} after {} passes (the two kicks were spent)",
             solution.error, solution.iterations
         );
         let tip = joint(&skeleton, 2);
@@ -412,6 +407,60 @@ mod tests {
         let straight = (joint(&skeleton, 1) - joint(&skeleton, 0)).normalize();
         let still = (joint(&skeleton, 2) - joint(&skeleton, 1)).normalize();
         assert!(straight.dot(still) > 0.9999, "left straight, not nudged");
+    }
+
+    #[test]
+    fn a_joint_limit_holds_the_chain_short_of_a_target_it_could_otherwise_reach() {
+        use crate::bone::JointLimit;
+
+        // The elbow may only bend ±5°. Both links still fit the target's
+        // distance, but only by folding the elbow ~74°, so the solve has to
+        // stop against the limit rather than turning through it.
+        let mut skeleton = chain_bones(3, 1.0);
+        let elbow = JointLimit::new(Vec3::Z, -5.0, 5.0);
+        skeleton.set_bone_limit(1, Some(elbow)).unwrap();
+        let target = Vec3::new(0.0, 1.6, 0.0);
+        let solution = solve_ccd(
+            &mut skeleton,
+            &[0, 1, 2],
+            target,
+            IkSettings {
+                tolerance: 1e-2,
+                iterations: 128,
+            },
+        )
+        .unwrap();
+        assert!(!solution.reached, "error {}", solution.error);
+        assert!(
+            solution.error > 0.1,
+            "held well short of the target: {}",
+            solution.error
+        );
+
+        let rest = Quat::IDENTITY;
+        let pose = skeleton.pose_local(1).unwrap().rotation;
+        let swing = elbow.swing_degrees(rest, pose);
+        assert!(
+            (-5.0 - 1e-3..=5.0 + 1e-3).contains(&swing),
+            "elbow swung {swing}° past its ±5° limit"
+        );
+        // Rotations only, limits or not: the links did not stretch.
+        assert!((joint(&skeleton, 0).distance(joint(&skeleton, 1)) - 1.0).abs() < 1e-4);
+        assert!((joint(&skeleton, 1).distance(joint(&skeleton, 2)) - 1.0).abs() < 1e-4);
+
+        // With a hinge wide enough to fold that far, the same solve reaches.
+        let mut skeleton = chain_bones(3, 1.0);
+        skeleton
+            .set_bone_limit(1, Some(JointLimit::new(Vec3::Z, -90.0, 90.0)))
+            .unwrap();
+        let solution = solve_ccd(
+            &mut skeleton,
+            &[0, 1, 2],
+            target,
+            IkSettings::default(),
+        )
+        .unwrap();
+        assert!(solution.reached, "error {}", solution.error);
     }
 
     #[test]

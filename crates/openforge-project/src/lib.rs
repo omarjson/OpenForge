@@ -233,7 +233,7 @@ mod tests {
     use openforge_core::mesh::{Corner, Face, Mesh};
     use openforge_core::node::NodeKind;
     use openforge_core::{NodeId, Quat, Vec2, Vec3, Vec4};
-    use openforge_rig::{Bone, LocalTransform};
+    use openforge_rig::{Bone, JointLimit, LocalTransform};
 
     /// A two-triangle quad in the XY plane, with normals, UVs and a material
     /// slot on the face.
@@ -354,13 +354,15 @@ mod tests {
         let mut skeleton = Skeleton::new();
         for i in 0..3 {
             let parent = if i == 0 { None } else { Some(i - 1) };
-            skeleton
-                .add_bone(Bone::with_transform(
-                    format!("bone_{i}"),
-                    parent,
-                    LocalTransform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
-                ))
-                .unwrap();
+            let mut bone = Bone::with_transform(
+                format!("bone_{i}"),
+                parent,
+                LocalTransform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            );
+            if i == 1 {
+                bone = bone.with_limit(JointLimit::new(Vec3::Z, -45.0, 45.0));
+            }
+            skeleton.add_bone(bone).unwrap();
         }
         skeleton
             .set_pose_rotation(1, Quat::from_rotation_z(0.5))
@@ -599,11 +601,41 @@ mod tests {
         assert_eq!(influences[1].bone, 1);
         assert_eq!(rig.bind.len(), 4);
 
+        // The hinge limit is the rig's, not the pose's: it comes back with the
+        // bones, and one without a limit stays unlimited.
+        let limit = rig.skeleton.bones()[1].limit.expect("the limit came back");
+        assert_eq!(limit.min_degrees, -45.0);
+        assert_eq!(limit.max_degrees, 45.0);
+        assert!(limit.axis.abs_diff_eq(Vec3::Z, 1e-6));
+        assert!(rig.skeleton.bones()[0].limit.is_none());
+
         // The driven node is mapped to the rebuilt scene's fresh id.
         let node = loaded.scene.get(rig.node.expect("a driven node")).unwrap();
         assert_eq!(node.name, "Plates");
         assert_eq!(loaded.summary().bones, 3);
         assert_eq!(loaded.summary(), project.summary());
+    }
+
+    #[test]
+    fn an_unlimited_bone_writes_no_limit_and_a_limited_one_reads_back_clamped() {
+        let project = rigged_project();
+        let text = project.to_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let bones = &value["rig"]["bones"];
+        assert!(bones[0].get("limit").is_none(), "no empty limit key");
+        assert_eq!(bones[1]["limit"]["max_degrees"], 45.0);
+
+        // A file whose pose sits outside its own limit opens clamped: limits
+        // are enforced on load through the same setter as a live pose.
+        let mut value = value;
+        value["rig"]["bones"][1]["limit"]["min_degrees"] = serde_json::json!(0.0);
+        value["rig"]["bones"][1]["limit"]["max_degrees"] = serde_json::json!(10.0);
+        let loaded = Project::from_json(&value.to_string()).unwrap();
+        let rig = loaded.rig.expect("the rig loads");
+        let limit = rig.skeleton.bones()[1].limit.expect("the tightened limit");
+        let pose = rig.skeleton.pose_local(1).unwrap().rotation;
+        let swing = limit.swing_degrees(Quat::IDENTITY, pose);
+        assert!(swing <= 10.0 + 1e-3, "pose opened at {swing}°");
     }
 
     #[test]

@@ -22,7 +22,7 @@ use openforge_core::node::{Node, NodeKind};
 use openforge_core::scene::Scene;
 use openforge_core::{NodeId, Vec3};
 use openforge_materials::{Material, MaterialLibrary, Texture};
-use openforge_rig::{Bone, LocalTransform, Skeleton, SkinWeights};
+use openforge_rig::{Bone, JointLimit, LocalTransform, Skeleton, SkinWeights};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -211,6 +211,20 @@ pub(crate) struct DocBone {
     pub parent: Option<usize>,
     pub transform: Transform,
     pub pose: Transform,
+    /// The bone's hinge limit, when it has one. Optional and defaulted, so
+    /// files written before limits existed still load (and unlimited bones do
+    /// not litter the file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<DocLimit>,
+}
+
+/// A joint limit as the document spells it: the local axis plus the allowed
+/// swing in degrees.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocLimit {
+    pub axis: Vec3,
+    pub min_degrees: f32,
+    pub max_degrees: f32,
 }
 
 /// The per-vertex weights: the influence cap plus one row per vertex.
@@ -331,6 +345,11 @@ impl Doc {
                         .pose_local(index)
                         .map(|t| trs_of(*t))
                         .unwrap_or_else(|_| trs_of(bone.transform)),
+                    limit: bone.limit.map(|limit| DocLimit {
+                        axis: limit.axis,
+                        min_degrees: limit.min_degrees,
+                        max_degrees: limit.max_degrees,
+                    }),
                 })
                 .collect(),
             weights: DocWeights {
@@ -475,6 +494,23 @@ impl Doc {
                         })?;
                 }
                 for (index, bone) in doc.bones.iter().enumerate() {
+                    if let Some(limit) = &bone.limit {
+                        skeleton
+                            .set_bone_limit(
+                                index,
+                                Some(JointLimit::new(
+                                    limit.axis,
+                                    limit.min_degrees,
+                                    limit.max_degrees,
+                                )),
+                            )
+                            .map_err(|error| {
+                                ProjectError::Malformed(format!(
+                                    "rig bone {index} ({:?}) limit: {error}",
+                                    bone.name
+                                ))
+                            })?;
+                    }
                     skeleton
                         .set_pose_local(index, local_of(bone.pose))
                         .map_err(|error| {
