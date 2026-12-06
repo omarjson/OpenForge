@@ -4,8 +4,9 @@
 //! geometry that the app can turn into core scene nodes. Every writer takes
 //! [`MeshData`].
 
+use glam::Mat3;
 use openforge_core::mesh::Mesh;
-use openforge_core::Vec3;
+use openforge_core::{Mat4, Vec3};
 use std::path::Path;
 use thiserror::Error;
 
@@ -139,6 +140,39 @@ pub fn export_path(path: &Path, data: &MeshData) -> IoResult<()> {
         Some(Format::Off) => off::export(path, data),
         Some(Format::Fbx) => fbx::export(path, data),
         None => Err(IoError::Unsupported("unrecognized file extension")),
+    }
+}
+
+/// Bake a file's placement into a mesh, the way every loader applies what a
+/// file's own node tree says.
+///
+/// Positions move by `transform`, normals turn by the inverse transpose of its
+/// linear part — so a non-uniform scale still leaves them perpendicular to the
+/// surface — and a mirroring transform (a negative determinant) reverses every
+/// face's corners, so its outside stays outside. A flattened or otherwise
+/// singular linear part has no inverse to give: the authored normals are kept
+/// and the faces are left alone.
+pub(crate) fn place_mesh(mesh: &mut Mesh, transform: Mat4) {
+    if transform == Mat4::IDENTITY {
+        return;
+    }
+    let linear = Mat3::from_mat4(transform);
+    let determinant = linear.determinant();
+    let normal_matrix = if determinant.abs() > 1e-12 {
+        linear.inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    };
+    for position in &mut mesh.positions {
+        *position = transform.transform_point3(*position);
+    }
+    for normal in &mut mesh.normals {
+        *normal = (normal_matrix * *normal).normalize_or_zero();
+    }
+    if determinant < 0.0 {
+        for face in &mut mesh.faces {
+            face.corners.reverse();
+        }
     }
 }
 

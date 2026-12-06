@@ -7,14 +7,19 @@
 //!
 //! The scene graph is read too: a file's `nodes` carry a matrix or a
 //! translation/rotation/scale, children inherit their parent's, and one mesh
-//! may be placed by several nodes. The transform is baked into the vertices (as
-//! the COLLADA and FBX loaders do), so an imported model lands where the file
-//! put it.
+//! may be placed by several nodes. The transform is baked into the vertices
+//! through the crate's shared `place_mesh` (as the COLLADA and FBX loaders
+//! do), so an imported model lands where the file put it.
+//!
+//! Export covers two shapes: [`export`] writes a single mesh at the origin, and
+//! [`export_skinned`] writes a rigged character — the skeleton as joint nodes
+//! with a skin and inverse bind matrices, the weights as `JOINTS_0`/`WEIGHTS_0`,
+//! and every [`BoneClip`] as a glTF animation.
 
-use crate::{finalize_mesh, IoError, IoResult, LoadedScene, MeshData};
-use glam::Mat3;
+use crate::{finalize_mesh, place_mesh, IoError, IoResult, LoadedScene, MeshData};
 use openforge_core::mesh::{Corner, Face, Mesh};
 use openforge_core::{Mat4, Quat, Vec2, Vec3};
+use openforge_rig::{LocalTransform, Skeleton, SkinWeights};
 use std::fs;
 use std::path::Path;
 
@@ -298,13 +303,15 @@ fn build_from_gltf(json_text: &str, embedded_bin: Option<&[u8]>, base: Option<&P
             let Some((mesh, material)) = built.get(placement.mesh) else {
                 continue;
             };
-            let mut mesh = mesh.clone();
+            // Normals are completed before the placement, so computed ones
+            // are not left as a placeholder a rotation would turn.
+            let mut mesh = finalize_mesh(mesh.clone());
             place_mesh(&mut mesh, placement.world);
             meshes.push(MeshData {
                 name: placement
                     .name
                     .unwrap_or_else(|| mesh_names[placement.mesh].clone()),
-                mesh: finalize_mesh(mesh),
+                mesh,
                 material: material.clone(),
             });
         }
@@ -458,40 +465,6 @@ fn quaternion(dom: Option<&Dom>) -> Option<Quat> {
     }
     let q = Quat::from_xyzw(components[0], components[1], components[2], components[3]);
     (q.is_finite() && q.length_squared() > f32::EPSILON).then(|| q.normalize())
-}
-
-/// Bake a node's world transform into a mesh: positions move, normals turn by
-/// the inverse transpose (so a non-uniform scale still leaves them
-/// perpendicular to the surface), and a mirroring transform reverses each
-/// face's corners so its outside stays outside.
-fn place_mesh(mesh: &mut Mesh, world: Mat4) {
-    let linear = Mat3::from_mat4(world);
-    let determinant = linear.determinant();
-    let normal_matrix = if determinant.abs() > 1e-12 {
-        linear.inverse().transpose()
-    } else {
-        // A flattened node (a zero scale) leaves nothing to invert; the
-        // authored normals are the best answer left.
-        Mat3::IDENTITY
-    };
-    if world != Mat4::IDENTITY {
-        for position in &mut mesh.positions {
-            *position = world.transform_point3(*position);
-        }
-        for normal in &mut mesh.normals {
-            let turned = normal_matrix * *normal;
-            *normal = if turned.length_squared() > 0.0 {
-                turned.normalize()
-            } else {
-                Vec3::ZERO
-            };
-        }
-        if determinant < 0.0 {
-            for face in &mut mesh.faces {
-                face.corners.reverse();
-            }
-        }
-    }
 }
 
 fn size_of_component(ctype: u16) -> usize {
@@ -720,6 +693,436 @@ fn bounds_of(m: &Mesh) -> (Vec3, Vec3) {
 
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// --- Skinned export ---------------------------------------------------------------------
+
+/// A rig's own animation: one clip of bone-local transforms keyed over time.
+///
+/// glTF animations name nodes, and a skin's joints are nodes of their own, so a
+/// clip here keys bones by index and the writer makes each bone a node. Samples
+/// between keys are LINEAR.
+pub struct BoneClip {
+    /// The clip's name, kept as the glTF animation's name.
+    pub name: String,
+    /// One track per animated bone.
+    pub tracks: Vec<BoneTrack>,
+}
+
+impl BoneClip {
+    /// A clip with no tracks.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into(), tracks: Vec::new() }
+    }
+
+    /// Append a bone's track to the clip.
+    pub fn add_track(&mut self, track: BoneTrack) {
+        self.tracks.push(track);
+    }
+}
+
+/// One bone's local transform over time, in its parent's space.
+#[derive(Clone, Debug, Default)]
+pub struct BoneTrack {
+    /// Index of the bone this track drives.
+    pub bone: usize,
+    /// Keys, ideally in ascending time order: `(seconds, local transform)`.
+    pub keys: Vec<(f64, LocalTransform)>,
+}
+
+impl BoneTrack {
+    /// An empty track for `bone`.
+    pub fn new(bone: usize) -> Self {
+        Self { bone, keys: Vec::new() }
+    }
+
+    /// Add a key; the writer sorts them, so order does not matter here.
+    pub fn add_key(&mut self, time: f64, transform: LocalTransform) {
+        self.keys.push((time, transform));
+    }
+}
+
+/// A rigged character ready to write: the mesh at its bind pose, the skeleton
+/// that poses it, the per-vertex weights binding the two, and the clips that
+/// animate the bones.
+///
+/// Unlike the scene-less [`MeshData`] export, this writes the rig itself: one
+/// node per bone, a `skin` naming them all with their inverse bind matrices,
+/// `JOINTS_0`/`WEIGHTS_0` on the mesh, and one glTF animation per clip. A file
+/// written this way is no longer a static mesh — another tool can pose it and
+/// play its clips.
+pub struct SkinnedExport<'a> {
+    /// The mesh, at its bind pose (the positions the weights were assigned to).
+    pub mesh: &'a MeshData,
+    /// The skeleton that poses the mesh; its bind pose is the file's rest pose.
+    pub skeleton: &'a Skeleton,
+    /// The weights binding each mesh vertex to the skeleton's bones.
+    pub weights: &'a SkinWeights,
+    /// The clips to write, one glTF animation each.
+    pub clips: &'a [BoneClip],
+}
+
+/// Write a rigged character: `.gltf` gets its own external `.bin`, anything
+/// else a self-contained GLB.
+pub fn export_skinned(path: &Path, data: &SkinnedExport) -> IoResult<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("gltf") {
+        let bin_name = format!("{}.bin", data.mesh.name);
+        let (json, bin) = build_skinned(data, Some(&bin_name))?;
+        fs::write(path.with_file_name(&bin_name), &bin)?;
+        fs::write(path, json)?;
+    } else {
+        let (json, bin) = build_skinned(data, None)?;
+        fs::write(path, assemble_glb(json, bin))?;
+    }
+    Ok(())
+}
+
+/// The binary buffer being built and the JSON fragments describing it.
+struct GltfBuffer {
+    bytes: Vec<u8>,
+    views: Vec<String>,
+    accessors: Vec<String>,
+}
+
+impl GltfBuffer {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), views: Vec::new(), accessors: Vec::new() }
+    }
+
+    /// Append `data` as a four-byte-aligned bufferView.
+    fn view(&mut self, data: &[u8]) -> usize {
+        while self.bytes.len() % 4 != 0 {
+            self.bytes.push(0);
+        }
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        self.views.push(format!(
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}",
+            offset,
+            data.len()
+        ));
+        self.views.len() - 1
+    }
+
+    /// An accessor over `view`, with `min`/`max` when the spec wants them.
+    fn accessor(
+        &mut self,
+        view: usize,
+        component_type: u16,
+        count: usize,
+        kind: &str,
+        bounds: Option<(&[f32], &[f32])>,
+    ) -> usize {
+        let bounds = match bounds {
+            Some((min, max)) => format!(
+                ",\"min\":[{}],\"max\":[{}]",
+                components_json(min),
+                components_json(max)
+            ),
+            None => String::new(),
+        };
+        self.accessors.push(format!(
+            "{{\"bufferView\":{},\"componentType\":{},\"count\":{},\"type\":\"{}\"{}}}",
+            view, component_type, count, kind, bounds
+        ));
+        self.accessors.len() - 1
+    }
+}
+
+fn components_json(values: &[f32]) -> String {
+    values.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn f32_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+    values
+        .into_iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// Build the JSON and binary of a rigged character. `buffer_uri` is `Some` for
+/// an external `.bin` and `None` for GLB.
+fn build_skinned(
+    data: &SkinnedExport,
+    buffer_uri: Option<&str>,
+) -> IoResult<(String, Vec<u8>)> {
+    let mesh = &data.mesh.mesh;
+    let bone_count = data.skeleton.len();
+    if bone_count == 0 {
+        return Err(IoError::Unsupported("a skin needs at least one bone"));
+    }
+    if bone_count > u16::MAX as usize {
+        return Err(IoError::Unsupported("a skin with more than 65535 bones"));
+    }
+    if data.weights.bone_count() != bone_count || data.weights.vertex_count() != mesh.positions.len()
+    {
+        return Err(IoError::Unsupported(
+            "the skin weights do not cover the mesh and skeleton",
+        ));
+    }
+    if mesh.positions.is_empty() {
+        return Err(IoError::Unsupported("a skinned mesh needs vertices"));
+    }
+
+    let mut buffer = GltfBuffer::new();
+
+    // Attributes, one slot per mesh vertex.
+    let positions: Vec<f32> = mesh
+        .positions
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .collect();
+    let (min, max) = bounds_of(mesh);
+    let position_view = buffer.view(&f32_bytes(positions.iter().copied()));
+    let position_accessor = buffer.accessor(
+        position_view,
+        F32,
+        mesh.positions.len(),
+        "VEC3",
+        Some((&[min.x, min.y, min.z], &[max.x, max.y, max.z])),
+    );
+    let mut attributes = format!("\"POSITION\":{position_accessor}");
+
+    // Normals and UVs are written per vertex, so only when the mesh holds one
+    // value per position; otherwise a viewer computes its own.
+    if mesh.normals.len() == mesh.positions.len() && !mesh.normals.is_empty() {
+        let normals: Vec<f32> = mesh
+            .normals
+            .iter()
+            .flat_map(|n| [n.x, n.y, n.z])
+            .collect();
+        let view = buffer.view(&f32_bytes(normals));
+        let accessor = buffer.accessor(view, F32, mesh.normals.len(), "VEC3", None);
+        attributes.push_str(&format!(",\"NORMAL\":{accessor}"));
+    }
+    if mesh.uvs.len() == mesh.positions.len() && !mesh.uvs.is_empty() {
+        let uvs: Vec<f32> = mesh.uvs.iter().flat_map(|t| [t.x, t.y]).collect();
+        let view = buffer.view(&f32_bytes(uvs));
+        let accessor = buffer.accessor(view, F32, mesh.uvs.len(), "VEC2", None);
+        attributes.push_str(&format!(",\"TEXCOORD_0\":{accessor}"));
+    }
+
+    // Four influences per vertex, the unused slots zero-weighted.
+    let mut joint_bytes: Vec<u8> = Vec::with_capacity(mesh.positions.len() * 8);
+    let mut weight_values: Vec<f32> = Vec::with_capacity(mesh.positions.len() * 4);
+    for vertex in 0..mesh.positions.len() {
+        let mut joints = [0u16; 4];
+        let mut weights = [0.0f32; 4];
+        let influences = data.weights.influences(vertex).unwrap_or(&[]);
+        if influences.is_empty() {
+            // A vertex the rig does not weight still has to be skinned by
+            // something: the first joint carries it rigidly.
+            weights[0] = 1.0;
+        } else {
+            for (slot, influence) in influences.iter().take(4).enumerate() {
+                joints[slot] = influence.bone as u16;
+                weights[slot] = influence.weight;
+            }
+        }
+        for joint in joints {
+            joint_bytes.extend_from_slice(&joint.to_le_bytes());
+        }
+        weight_values.extend(weights);
+    }
+    let joints_view = buffer.view(&joint_bytes);
+    let joints_accessor = buffer.accessor(joints_view, U16, mesh.positions.len(), "VEC4", None);
+    let weights_view = buffer.view(&f32_bytes(weight_values));
+    let weights_accessor = buffer.accessor(weights_view, F32, mesh.positions.len(), "VEC4", None);
+    attributes.push_str(&format!(
+        ",\"JOINTS_0\":{joints_accessor},\"WEIGHTS_0\":{weights_accessor}"
+    ));
+
+    // Indices, corner by corner, as the mesh's own faces index them.
+    let mut index_bytes: Vec<u8> = Vec::new();
+    for face in &mesh.faces {
+        for corner in &face.corners {
+            index_bytes.extend_from_slice(&corner.position.to_le_bytes());
+        }
+    }
+    let index_count: usize = mesh.faces.iter().map(|face| face.corners.len()).sum();
+    let index_view = buffer.view(&index_bytes);
+    let index_accessor = buffer.accessor(index_view, U32, index_count, "SCALAR", None);
+
+    // Inverse bind matrices: the inverse of each bone's bind world transform.
+    let mut bind_bytes: Vec<u8> = Vec::with_capacity(bone_count * 64);
+    for world in data.skeleton.bind_world_matrices() {
+        let inverse = world.inverse();
+        let matrix = if inverse.is_finite() { inverse } else { Mat4::IDENTITY };
+        for value in matrix.to_cols_array() {
+            bind_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let bind_view = buffer.view(&bind_bytes);
+    let bind_accessor = buffer.accessor(bind_view, F32, bone_count, "MAT4", None);
+
+    // One node per bone, plus the mesh node first.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); bone_count];
+    let mut roots: Vec<usize> = Vec::new();
+    for (index, bone) in data.skeleton.bones().iter().enumerate() {
+        match bone.parent {
+            Some(parent) if parent < bone_count && parent < index => children[parent].push(1 + index),
+            _ => roots.push(1 + index),
+        }
+    }
+    let mut nodes: Vec<String> = Vec::with_capacity(bone_count + 1);
+    nodes.push(format!(
+        "{{\"mesh\":0,\"skin\":0,\"name\":\"{}\"}}",
+        escape(&data.mesh.name)
+    ));
+    for (index, bone) in data.skeleton.bones().iter().enumerate() {
+        let transform = bone.transform;
+        let child_list = children[index]
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        nodes.push(format!(
+            "{{\"name\":\"{}\",\"translation\":[{},{},{}],\"rotation\":[{},{},{},{}],\"scale\":[{},{},{}]{}}}",
+            escape(&bone.name),
+            transform.translation.x,
+            transform.translation.y,
+            transform.translation.z,
+            transform.rotation.x,
+            transform.rotation.y,
+            transform.rotation.z,
+            transform.rotation.w,
+            transform.scale.x,
+            transform.scale.y,
+            transform.scale.z,
+            if child_list.is_empty() {
+                String::new()
+            } else {
+                format!(",\"children\":[{child_list}]")
+            }
+        ));
+    }
+
+    let joints = (1..=bone_count)
+        .map(|node| node.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let skin_root = if roots.len() == 1 {
+        format!(",\"skeleton\":{}", roots[0])
+    } else {
+        String::new()
+    };
+    let skin = format!(
+        "{{\"joints\":[{}],\"inverseBindMatrices\":{}{}}}",
+        joints, bind_accessor, skin_root
+    );
+
+    // One animation per clip, each bone keyed as translation, rotation and
+    // scale channels over a shared time accessor.
+    let mut animations: Vec<String> = Vec::new();
+    for clip in data.clips {
+        let mut samplers: Vec<String> = Vec::new();
+        let mut channels: Vec<String> = Vec::new();
+        for track in &clip.tracks {
+            if track.bone >= bone_count {
+                continue;
+            }
+            let mut keys: Vec<(f64, LocalTransform)> = track
+                .keys
+                .iter()
+                .copied()
+                .filter(|(time, _)| time.is_finite() && *time >= 0.0)
+                .collect();
+            keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            keys.dedup_by(|a, b| a.0 == b.0);
+            if keys.is_empty() {
+                continue;
+            }
+            let times: Vec<f32> = keys.iter().map(|(time, _)| *time as f32).collect();
+            let first = times[0];
+            let last = *times.last().unwrap_or(&first);
+            let time_view = buffer.view(&f32_bytes(times.iter().copied()));
+            let time_accessor = buffer.accessor(
+                time_view,
+                F32,
+                times.len(),
+                "SCALAR",
+                Some((&[first], &[last])),
+            );
+            let translations: Vec<f32> = keys
+                .iter()
+                .flat_map(|(_, t)| [t.translation.x, t.translation.y, t.translation.z])
+                .collect();
+            let rotations: Vec<f32> = keys
+                .iter()
+                .flat_map(|(_, t)| [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
+                .collect();
+            let scales: Vec<f32> = keys
+                .iter()
+                .flat_map(|(_, t)| [t.scale.x, t.scale.y, t.scale.z])
+                .collect();
+            for (path, kind, values) in [
+                ("translation", "VEC3", translations),
+                ("rotation", "VEC4", rotations),
+                ("scale", "VEC3", scales),
+            ] {
+                let view = buffer.view(&f32_bytes(values));
+                let accessor = buffer.accessor(view, F32, keys.len(), kind, None);
+                let sampler = samplers.len();
+                samplers.push(format!(
+                    "{{\"input\":{},\"output\":{},\"interpolation\":\"LINEAR\"}}",
+                    time_accessor, accessor
+                ));
+                channels.push(format!(
+                    "{{\"sampler\":{},\"target\":{{\"node\":{},\"path\":\"{}\"}}}}",
+                    sampler,
+                    1 + track.bone,
+                    path
+                ));
+            }
+        }
+        if channels.is_empty() {
+            continue;
+        }
+        animations.push(format!(
+            "{{\"name\":\"{}\",\"samplers\":[{}],\"channels\":[{}]}}",
+            escape(&clip.name),
+            samplers.join(","),
+            channels.join(",")
+        ));
+    }
+
+    let scene_nodes = std::iter::once("0".to_string())
+        .chain(roots.iter().map(usize::to_string))
+        .collect::<Vec<_>>()
+        .join(",");
+    let buffer_json = match buffer_uri {
+        Some(uri) => format!(
+            "{{\"byteLength\":{},\"uri\":\"{}\"}}",
+            buffer.bytes.len(),
+            escape(uri)
+        ),
+        None => format!("{{\"byteLength\":{}}}", buffer.bytes.len()),
+    };
+    let json = format!(
+        concat!(
+            "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"OpenForge\"}},",
+            "\"buffers\":[{}],",
+            "\"bufferViews\":[{}],",
+            "\"accessors\":[{}],",
+            "\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{}}}]}}],",
+            "\"nodes\":[{}],",
+            "\"skins\":[{}],",
+            "\"animations\":[{}],",
+            "\"scenes\":[{{\"nodes\":[{}]}}],\"scene\":0}}"
+        ),
+        buffer_json,
+        buffer.views.join(","),
+        buffer.accessors.join(","),
+        escape(&data.mesh.name),
+        attributes,
+        index_accessor,
+        nodes.join(","),
+        skin,
+        animations.join(","),
+        scene_nodes
+    );
+    Ok((json, buffer.bytes))
 }
 
 // --- Minimal JSON parser (recursive descent) ---------------------------------------------
@@ -1060,6 +1463,295 @@ mod tests {
         );
         let loaded = import_bytes(&glb).unwrap();
         assert_near(loaded.meshes[0].mesh.positions[1], Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    /// A three-bone chain and a triangle whose three vertices each follow one
+    /// bone at full weight.
+    fn rigged_triangle() -> (MeshData, Skeleton, SkinWeights) {
+        let mut mesh = Mesh::new();
+        mesh.add_vertex(Vec3::new(0.0, 0.0, 0.0));
+        mesh.add_vertex(Vec3::new(1.0, 0.0, 0.0));
+        mesh.add_vertex(Vec3::new(0.0, 1.0, 0.0));
+        mesh.add_face(&[0, 1, 2]);
+        mesh.compute_smooth_normals();
+        let data = MeshData { name: "rig".into(), mesh, material: None };
+        let skeleton = Skeleton::chain("bone", 3, Vec3::new(0.0, 1.0, 0.0));
+        let mut weights = SkinWeights::new(3, 3);
+        for vertex in 0..3 {
+            weights.set_weights(vertex, &[(vertex, 1.0)]).unwrap();
+        }
+        (data, skeleton, weights)
+    }
+
+    /// The JSON text and the BIN chunk of a GLB.
+    fn chunks(glb: &[u8]) -> (String, Vec<u8>) {
+        let mut json = String::new();
+        let mut bin = Vec::new();
+        let mut cursor = 12usize;
+        while cursor + 8 <= glb.len() {
+            let length = u32::from_le_bytes([
+                glb[cursor],
+                glb[cursor + 1],
+                glb[cursor + 2],
+                glb[cursor + 3],
+            ]) as usize;
+            let kind = u32::from_le_bytes([
+                glb[cursor + 4],
+                glb[cursor + 5],
+                glb[cursor + 6],
+                glb[cursor + 7],
+            ]);
+            let start = cursor + 8;
+            let end = (start + length).min(glb.len());
+            if kind == CHUNK_JSON {
+                json = String::from_utf8_lossy(&glb[start..end]).to_string();
+            } else if kind == CHUNK_BIN {
+                bin = glb[start..end].to_vec();
+            }
+            cursor = start + length;
+        }
+        (json, bin)
+    }
+
+    /// A float accessor's values, read back through its bufferView.
+    fn accessor_f32(dom: &Dom, bin: &[u8], index: usize) -> Vec<f32> {
+        let accessors = dom.get("accessors").and_then(|d| d.as_arr()).unwrap();
+        let views = dom.get("bufferViews").and_then(|d| d.as_arr()).unwrap();
+        let accessor = &accessors[index];
+        let view = &views[accessor
+            .get("bufferView")
+            .and_then(|d| d.as_u64())
+            .unwrap() as usize];
+        let offset = view.get("byteOffset").and_then(|d| d.as_u64()).unwrap() as usize;
+        let length = view.get("byteLength").and_then(|d| d.as_u64()).unwrap() as usize;
+        bin[offset..offset + length]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// An unsigned-short accessor's values, read back through its bufferView.
+    fn accessor_u16(dom: &Dom, bin: &[u8], index: usize) -> Vec<u16> {
+        let accessors = dom.get("accessors").and_then(|d| d.as_arr()).unwrap();
+        let views = dom.get("bufferViews").and_then(|d| d.as_arr()).unwrap();
+        let accessor = &accessors[index];
+        let view = &views[accessor
+            .get("bufferView")
+            .and_then(|d| d.as_u64())
+            .unwrap() as usize];
+        let offset = view.get("byteOffset").and_then(|d| d.as_u64()).unwrap() as usize;
+        let length = view.get("byteLength").and_then(|d| d.as_u64()).unwrap() as usize;
+        bin[offset..offset + length]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    fn skinned_json(
+        data: &MeshData,
+        skeleton: &Skeleton,
+        weights: &SkinWeights,
+        clips: &[BoneClip],
+    ) -> (Dom, Vec<u8>) {
+        let (json, bin) = build_skinned(
+            &SkinnedExport { mesh: data, skeleton, weights, clips },
+            None,
+        )
+        .unwrap();
+        (parse_json(&json), bin)
+    }
+
+    #[test]
+    fn a_skinned_export_carries_the_rig_and_the_weights() {
+        let (data, skeleton, weights) = rigged_triangle();
+        let (dom, bin) = skinned_json(&data, &skeleton, &weights, &[]);
+
+        let nodes = dom.get("nodes").and_then(|d| d.as_arr()).unwrap();
+        assert_eq!(nodes.len(), 4, "the mesh node plus one per bone");
+        assert_eq!(nodes[0].get("mesh").and_then(|d| d.as_u64()), Some(0));
+        assert_eq!(nodes[0].get("skin").and_then(|d| d.as_u64()), Some(0));
+        assert_eq!(nodes[1].get("name").and_then(|d| d.as_str()), Some("bone_0"));
+        assert_eq!(
+            nodes[1].get("children").and_then(|d| d.as_arr()).map(|c| c.len()),
+            Some(1),
+            "the first bone parents the second"
+        );
+
+        let skin = &dom.get("skins").and_then(|d| d.as_arr()).unwrap()[0];
+        let joints: Vec<u64> = skin
+            .get("joints")
+            .and_then(|d| d.as_arr())
+            .unwrap()
+            .iter()
+            .map(|joint| joint.as_u64().unwrap())
+            .collect();
+        assert_eq!(joints, vec![1, 2, 3]);
+
+        // The inverse bind matrices undo the bind worlds: the second bone
+        // sits one unit up, so its matrix brings (0, 1, 0) back to the origin.
+        let bind_accessor = skin.get("inverseBindMatrices").and_then(|d| d.as_u64()).unwrap() as usize;
+        let bind = accessor_f32(&dom, &bin, bind_accessor);
+        assert_eq!(bind.len(), 48);
+        let mut cols = [0.0f32; 16];
+        cols.copy_from_slice(&bind[16..32]);
+        assert_near(
+            Mat4::from_cols_array(&cols).transform_point3(Vec3::new(0.0, 1.0, 0.0)),
+            Vec3::ZERO,
+        );
+
+        let primitive = &dom.get("meshes").and_then(|d| d.as_arr()).unwrap()[0]
+            .get("primitives")
+            .and_then(|d| d.as_arr())
+            .unwrap()[0];
+        let attributes = primitive.get("attributes").unwrap();
+        assert!(attributes.get("JOINTS_0").is_some());
+        assert!(attributes.get("WEIGHTS_0").is_some());
+        let weights_accessor = attributes.get("WEIGHTS_0").and_then(|d| d.as_u64()).unwrap() as usize;
+        let stored = accessor_f32(&dom, &bin, weights_accessor);
+        assert_eq!(stored.len(), 12, "four influences per vertex");
+        for chunk in stored.chunks(4) {
+            assert!((chunk.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{chunk:?}");
+        }
+        assert_eq!(&stored[4..8], &[1.0, 0.0, 0.0, 0.0], "vertex 1 follows bone 1");
+    }
+
+    #[test]
+    fn an_unweighted_vertex_still_follows_one_bone() {
+        let (data, skeleton, _) = rigged_triangle();
+        let mut weights = SkinWeights::new(3, 3);
+        weights.set_weights(0, &[(2, 1.0)]).unwrap();
+        let (dom, bin) = skinned_json(&data, &skeleton, &weights, &[]);
+        let primitive = &dom.get("meshes").and_then(|d| d.as_arr()).unwrap()[0]
+            .get("primitives")
+            .and_then(|d| d.as_arr())
+            .unwrap()[0];
+        let attributes = primitive.get("attributes").unwrap();
+        let weights_accessor = attributes.get("WEIGHTS_0").and_then(|d| d.as_u64()).unwrap() as usize;
+        let stored = accessor_f32(&dom, &bin, weights_accessor);
+        assert_eq!(&stored[4..8], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&stored[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        // The influence's bone index travels in JOINTS_0: vertex 0 follows
+        // the last bone.
+        let joints_accessor = attributes.get("JOINTS_0").and_then(|d| d.as_u64()).unwrap() as usize;
+        let joints = accessor_u16(&dom, &bin, joints_accessor);
+        assert_eq!(&joints[0..4], &[2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_node_turns_the_normals_it_turns_the_mesh_by() {
+        // A quarter turn about X: the triangle's computed +Z normal follows
+        // onto -Y. (Completed after the placement, it would have been left as
+        // a placeholder normal the turn merely rotated.)
+        let glb = placed_glb(
+            r#"[{"mesh":0,"rotation":[0.7071068,0.0,0.0,0.7071068]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert_eq!(mesh.normals.len(), 3);
+        assert_near(mesh.normals[0], Vec3::new(0.0, -1.0, 0.0));
+    }
+
+    #[test]
+    fn a_clip_becomes_a_gltf_animation_on_its_bones() {
+        let (data, skeleton, weights) = rigged_triangle();
+        let mut clip = BoneClip::new("wave");
+        let mut track = BoneTrack::new(1);
+        track.add_key(1.0, LocalTransform::from_rotation(Quat::from_rotation_z(0.5)));
+        track.add_key(0.0, LocalTransform::IDENTITY);
+        clip.add_track(track);
+
+        let (dom, bin) = skinned_json(&data, &skeleton, &weights, &[clip]);
+        let animations = dom.get("animations").and_then(|d| d.as_arr()).unwrap();
+        assert_eq!(animations.len(), 1);
+        let animation = &animations[0];
+        assert_eq!(animation.get("name").and_then(|d| d.as_str()), Some("wave"));
+        let channels = animation.get("channels").and_then(|d| d.as_arr()).unwrap();
+        assert_eq!(channels.len(), 3, "translation, rotation and scale");
+        let paths: Vec<&str> = channels
+            .iter()
+            .map(|channel| {
+                channel
+                    .get("target")
+                    .unwrap()
+                    .get("path")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(paths, vec!["translation", "rotation", "scale"]);
+        for channel in channels {
+            let target = channel.get("target").unwrap();
+            assert_eq!(
+                target.get("node").and_then(|d| d.as_u64()),
+                Some(2),
+                "bone 1 is node 2"
+            );
+        }
+        let sampler = &animation.get("samplers").and_then(|d| d.as_arr()).unwrap()[0];
+        let input = sampler.get("input").and_then(|d| d.as_u64()).unwrap() as usize;
+        assert_eq!(accessor_f32(&dom, &bin, input), vec![0.0, 1.0], "the keys were sorted");
+    }
+
+    #[test]
+    fn tracks_for_missing_bones_and_empty_clips_are_left_out() {
+        let (data, skeleton, weights) = rigged_triangle();
+        let mut missing = BoneClip::new("nobody");
+        let mut track = BoneTrack::new(9);
+        track.add_key(0.0, LocalTransform::IDENTITY);
+        missing.add_track(track);
+        let empty = BoneClip::new("empty");
+        let (dom, _bin) = skinned_json(&data, &skeleton, &weights, &[missing, empty]);
+        assert!(
+            dom.get("animations").and_then(|d| d.as_arr()).unwrap().is_empty(),
+            "nothing to animate is not an animation"
+        );
+    }
+
+    #[test]
+    fn a_skinned_file_still_imports_its_geometry() {
+        let (data, skeleton, weights) = rigged_triangle();
+        let (json, bin) = build_skinned(
+            &SkinnedExport { mesh: &data, skeleton: &skeleton, weights: &weights, clips: &[] },
+            None,
+        )
+        .unwrap();
+        let loaded = import_bytes(&assemble_glb(json, bin)).unwrap();
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_eq!(loaded.meshes[0].name, "rig");
+        assert_eq!(loaded.meshes[0].mesh.vertex_count(), 3);
+        assert_near(loaded.meshes[0].mesh.positions[1], Vec3::X);
+    }
+
+    #[test]
+    fn a_skin_that_cannot_be_one_is_refused() {
+        let (data, skeleton, weights) = rigged_triangle();
+        let empty = Skeleton::new();
+        assert!(build_skinned(
+            &SkinnedExport { mesh: &data, skeleton: &empty, weights: &weights, clips: &[] },
+            None
+        )
+        .is_err());
+
+        // Weights that name fewer bones than the skeleton has.
+        let short = SkinWeights::new(3, 2);
+        assert!(build_skinned(
+            &SkinnedExport { mesh: &data, skeleton: &skeleton, weights: &short, clips: &[] },
+            None
+        )
+        .is_err());
+
+        // Weights over a mesh of another size.
+        let mut loose = SkinWeights::new(5, 3);
+        loose.set_weights(0, &[(0, 1.0)]).unwrap();
+        assert!(build_skinned(
+            &SkinnedExport { mesh: &data, skeleton: &skeleton, weights: &loose, clips: &[] },
+            None
+        )
+        .is_err());
     }
 
     #[test]

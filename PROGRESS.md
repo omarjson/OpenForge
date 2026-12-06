@@ -7,7 +7,7 @@ OpenForge — progress toward ZModeler parity
 
 ENGINE
   Data model (nodes, mesh, selection, undo, tools)     █████████████████░░░  88%
-  Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII) ████████████████░░░░  84%
+  Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII) █████████████████░░░  87%
   Modeling ops (extrude, inset, bevel, mirror, weld, deformers) ████████████████░░░░  80%
   Boolean CSG                                          ████████████████░░░░  82%
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
@@ -27,8 +27,8 @@ APPLICATION SURFACE
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  81%
 
-Measured from the repo: 13 crates · 880 test fns · 53,615 lines of Rust
-Exact mean of the curated area scores: 81.6% (sum 1306 over 16 areas)
+Measured from the repo: 13 crates · 891 test fns · 54,430 lines of Rust
+Exact mean of the curated area scores: 81.8% (sum 1309 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 

@@ -24,7 +24,7 @@
 //! when the faces carry different slots) and one `Model` connected to the
 //! geometry.
 
-use crate::{finalize_mesh, IoError, IoResult, LoadedScene, MeshData};
+use crate::{finalize_mesh, place_mesh, IoError, IoResult, LoadedScene, MeshData};
 use openforge_core::mesh::{Corner, Face, Mesh};
 use openforge_core::{Mat4, Vec2, Vec3};
 use std::collections::{BTreeMap, HashMap};
@@ -521,7 +521,7 @@ pub fn import_str(text: &str) -> IoResult<LoadedScene> {
             _ => None,
         }) {
             if let Some(transform) = transforms.get(&id) {
-                mesh.mesh.transform(*transform);
+                place_mesh(&mut mesh.mesh, *transform);
             }
         }
         meshes.push(mesh);
@@ -1114,6 +1114,41 @@ Connections:  {{
             "the vertex sits under both models: {:?}",
             mesh.positions[1]
         );
+    }
+
+    #[test]
+    fn a_non_uniform_scale_does_not_skew_the_normals() {
+        // A model stretching Y five times, on a surface whose normal is
+        // diagonal: the inverse transpose keeps it perpendicular, where
+        // transforming it as a vector would tilt it into the stretch.
+        let text = "Objects:  {\n    Geometry: 100, \"Geometry::Tri\", \"Mesh\" {\n        Vertices: *9 { a: 0,0,0, 1,1,0, 2,0,0 }\n        PolygonVertexIndex: *3 { a: 0,1,-3 }\n        LayerElementNormal: 0 {\n            MappingInformationType: \"ByPolygonVertex\"\n            ReferenceInformationType: \"Direct\"\n            Normals: *9 { a: 0.7,0.7,0, 0.7,0.7,0, 0.7,0.7,0 }\n        }\n    }\n    Model: 200, \"Model::Tri\", \"Mesh\" {\n        Version: 232\n        Properties70:  {\n            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",1,5,1\n        }\n    }\n}\nConnections:  {\n    C: \"OO\",100,200\n}\n";
+        let loaded = import_str(text).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert_eq!(mesh.positions[1], Vec3::new(1.0, 5.0, 0.0));
+        for normal in &mesh.normals {
+            assert!(
+                normal.x > 0.9 && normal.y.abs() < 0.3,
+                "the normal was skewed with the scale: {normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirrored_model_keeps_its_faces_facing_out() {
+        // A negative X scale mirrors the triangle; its corners have to be
+        // reversed so the face still points along +Z.
+        let text = placed_document(
+            "    Model: 200, \"Model::Tri\", \"Mesh\" {\n        Version: 232\n        Properties70:  {\n            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",-1,1,1\n        }\n    }\n",
+            "    C: \"OO\",100,200\n",
+        );
+        let loaded = import_str(&text).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert!(
+            (mesh.positions[1] - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-5,
+            "the mirror moved the vertex: {:?}",
+            mesh.positions[1]
+        );
+        assert!(mesh.face_normal(0).z > 0.9, "the face turned inside out");
     }
 
     #[test]

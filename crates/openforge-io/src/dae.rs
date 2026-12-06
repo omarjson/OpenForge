@@ -14,7 +14,7 @@
 //! Export writes one Y-up geometry as index triangles, with a normals source
 //! when the mesh's normals are per-vertex.
 
-use crate::{finalize_mesh, IoError, IoResult, LoadedScene, MeshData};
+use crate::{finalize_mesh, place_mesh, IoError, IoResult, LoadedScene, MeshData};
 use openforge_core::mesh::Mesh;
 use openforge_core::{Mat4, Quat, Vec3};
 use std::collections::BTreeMap;
@@ -23,6 +23,17 @@ use std::path::Path;
 
 fn parse_err(message: impl Into<String>) -> IoError {
     IoError::Parse { format: "dae", message: message.into() }
+}
+
+/// A Z-up document's turn onto Y: `(x, y, z)` → `(x, z, -y)`, a rotation (its
+/// determinant is `+1`), so it never reverses a face.
+fn y_up_from_z_up() -> Mat4 {
+    Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -363,11 +374,13 @@ fn index_list(primitive: &Element) -> IoResult<Vec<usize>> {
 }
 
 /// Turns source indices of one geometry into mesh vertices and triangles.
+///
+/// The geometry is built in the file's own space; the visual scene's placement
+/// and the asset's up-axis turn are baked in afterwards with the shared
+/// `place_mesh`, so mirrored copies get their faces flipped and non-uniform
+/// scales keep the normals perpendicular.
 struct Builder<'a> {
     sources: &'a BTreeMap<String, Vec<f32>>,
-    z_up: bool,
-    /// The transform the visual scene's node puts this geometry through.
-    transform: Mat4,
     mesh: Mesh,
     /// `(source id, source index)` → mesh vertex.
     vertex_map: BTreeMap<(String, usize), u32>,
@@ -391,17 +404,10 @@ impl Builder<'_> {
             .get(base..base + 3)
             .map(|c| Vec3::new(c[0], c[1], c[2]))
             .ok_or_else(|| parse_err(format!("index {index} is outside `{source}`")))?;
-        // The node's transform is in the file's own space, so it is applied
-        // before the up-axis turn.
-        let position = self.transform.transform_point3(position);
-        let turn = |v: Vec3| if self.z_up { Vec3::new(v.x, v.z, -v.y) } else { v };
         let normal = normals
             .and_then(|floats| floats.get(base..base + 3))
-            .map(|n| {
-                let n = self.transform.transform_vector3(Vec3::new(n[0], n[1], n[2]));
-                turn(n)
-            });
-        let vertex = self.mesh.add_vertex(turn(position));
+            .map(|n| Vec3::new(n[0], n[1], n[2]));
+        let vertex = self.mesh.add_vertex(position);
         self.vertex_normal.push(normal);
         self.vertex_map.insert((source.to_string(), index), vertex);
         Ok(vertex)
@@ -557,8 +563,6 @@ pub fn import_str(text: &str) -> IoResult<LoadedScene> {
             .unwrap_or(Mat4::IDENTITY);
         let mut builder = Builder {
             sources: &sources,
-            z_up,
-            transform,
             mesh: Mesh::new(),
             vertex_map: BTreeMap::new(),
             vertex_normal: Vec::new(),
@@ -661,6 +665,14 @@ pub fn import_str(text: &str) -> IoResult<LoadedScene> {
                 }
             }
         }
+        // Normals are completed in the file's own space, then the node's
+        // placement lands before the up-axis turn; both go through the shared
+        // placement maths.
+        let mut mesh = finalize_mesh(mesh);
+        place_mesh(&mut mesh, transform);
+        if z_up {
+            place_mesh(&mut mesh, y_up_from_z_up());
+        }
         let name = geometry
             .attr("name")
             .or_else(|| geometry.attr("id"))
@@ -668,7 +680,7 @@ pub fn import_str(text: &str) -> IoResult<LoadedScene> {
             .to_string();
         meshes.push(MeshData {
             name,
-            mesh: finalize_mesh(mesh),
+            mesh,
             material: primitive_material,
         });
     }
@@ -1060,6 +1072,53 @@ mod tests {
             "the child's transform rides on the parent's: {:?}",
             mesh.positions[0]
         );
+    }
+
+    #[test]
+    fn a_non_uniform_scale_does_not_skew_the_normals() {
+        // A node stretching Y five times. Transforming the normal as a vector
+        // would tilt it toward the stretched axis; the inverse transpose keeps
+        // it perpendicular to the surface.
+        let text = r##"<COLLADA>
+  <library_geometries><geometry id="g" name="Tri"><mesh>
+    <source id="p"><float_array id="pa" count="9">0 0 0  1 0 0  0 1 0</float_array></source>
+    <source id="n"><float_array id="na" count="9">0.7 0.7 0  0.7 0.7 0  0.7 0.7 0</float_array></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="1">
+      <input semantic="VERTEX" source="#v" offset="0"/>
+      <input semantic="NORMAL" source="#n" offset="0"/>
+      <p>0 1 2</p>
+    </triangles>
+  </mesh></geometry></library_geometries>
+  <library_visual_scenes><visual_scene id="s">
+    <node id="n1"><scale>1 5 1</scale><instance_geometry url="#g"/></node>
+  </visual_scene></library_visual_scenes>
+</COLLADA>"##;
+        let loaded = import_str(text).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert!((mesh.positions[2] - Vec3::new(0.0, 5.0, 0.0)).length() < 1e-5);
+        for normal in &mesh.normals {
+            assert!(
+                normal.x > 0.9 && normal.y.abs() < 0.3,
+                "the normal was skewed with the scale: {normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirrored_node_keeps_its_faces_facing_out() {
+        // A negative X scale mirrors the triangle; its corners have to be
+        // reversed so the computed normals still point along +Z.
+        let text = placed_document("<scale>-1 1 1</scale>");
+        let loaded = import_str(&text).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert!(
+            (mesh.positions[1] - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-5,
+            "the mirror moved the vertex: {:?}",
+            mesh.positions[1]
+        );
+        assert!(mesh.normals[0].z > 0.9, "normal {:?}", mesh.normals[0]);
+        assert!(mesh.face_normal(0).z > 0.9, "the face turned inside out");
     }
 
     #[test]

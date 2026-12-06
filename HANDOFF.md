@@ -42,12 +42,12 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 - CI: `gh run list --repo omarjson/OpenForge`; each run is ~3–5 min across 7
   jobs. Watch with `gh run watch <id> --repo omarjson/OpenForge --exit-status`.
 
-## 4. Repo layout — 13 crates (880 `#[test]` fns; 883 tests pass, 2 doc-tests ignored)
+## 4. Repo layout — 13 crates (891 `#[test]` fns; 894 tests pass, 2 doc-tests ignored)
 
 | Crate | Tests | Purpose |
 |-------|-------|---------|
 | `openforge-core` | 59 | `Mesh` (including its marked UV seams: `mark_seam`/`clear_seams`/`is_seam`, stored sorted and saved with the mesh), `Scene`, nodes, selection, undo (a stack generic over its snapshot, so the app restores a scene and its clip library together), tools. The data model. `uv_sphere` carries spherical UVs; **`Mesh::edges()` is the one edge enumeration** the whole app numbers edges by, `Selection::selected_faces` is the one face-set read (it answers only at the face level — an edge index is not a face index), **`selected_element_node` is the one answer to which node a sub-object selection belongs to** (Local gizmo axes fall back to it when nothing but sub-objects is selected), and **`subselect` holds the Select menu's maths** (all/invert/grow/shrink plus the edge loop/ring walks) on that same edge list. `Node::lod` is the one game tag (untagged by default). `Transform::euler_degrees`/`set_euler_degrees` are the one XYZ-Euler view of a rotation the panels edit through. |
-| `openforge-io` | 51 | Import/export: OBJ, glTF/GLB, PLY, STL, COLLADA (a hand-written XML subset reader), OFF and FBX ASCII (a hand-written reader for the FBX text schema — node tree, complement-closed n-gons, the normal/UV/material layers — plus a writer for the same subset). **Every loader bakes the file's placement into the vertices**, and glTF now reads the scene graph too: each node's `matrix` or translation/rotation/scale, inherited down the tree, one mesh placeable by several nodes, and the scene's roots picked from `scenes`/`scene` (or the unparented nodes when a file writes none). |
+| `openforge-io` | 62 | Import/export: OBJ, glTF/GLB, PLY, STL, COLLADA (a hand-written XML subset reader), OFF and FBX ASCII (a hand-written reader for the FBX text schema — node tree, complement-closed n-gons, the normal/UV/material layers — plus a writer for the same subset). **Every loader bakes the file's placement into the vertices through one shared `place_mesh`**: positions move, normals turn by the inverse transpose of the linear part, and a mirroring placement reverses each face's corners. glTF reads the scene graph too — each node's `matrix` or translation/rotation/scale, inherited down the tree, one mesh placeable by several nodes, roots picked from `scenes`/`scene` (or the unparented nodes when a file writes none) — and COLLADA and FBX share the same maths. glTF also **writes a rigged character**: `export_skinned` emits one node per bone, a `skin` with inverse bind matrices, `JOINTS_0`/`WEIGHTS_0` on the mesh and one animation per `BoneClip`. |
 | `openforge-ops` | 19 | `MeshOps` extension trait: bevel, bridge, mirror, triangulate, flip, delete_edges, edge_loops, ring, **taper/twist/bend deformers**, and **grid-cluster decimation** (`decimate_clustered`) for LOD chains. |
 | `openforge-materials` | 67 | Phong/Lambert materials, colours, `Texture` (+ `resized` for shared-size texture arrays), and the **four map kinds** (`MapKind::Diffuse`/`Normal`/`Specular`/`Emissive` as `Material` fields with `map`/`set_map`). `maps.rs` is the sampler of record — `MapTexels::sample`/`IDENTITY`, `tangent_frame` (a frame from a triangle's positions and UVs alone), `apply_normal_map` — and `shading.rs` holds `shade_surface`, **the one Phong surface the CPU painter and the GPU shader both mirror**. `bake::bake_mesh` rasterises a mesh's faces in UV space and shades every covered texel into a new `Texture` — the material's maps and the viewport shading mode, written into the layout the UVs already use. `Texture::encode_png` and `MaterialLibrary::save_texture_to_file` write a texture out as a PNG, which is how a bake leaves the app. |
 | `openforge-render` | 105 | Camera/vertex/uniform plumbing — the orbit camera also carries the **orthographic** projection and its own up vector, which is what makes the GPU image agree with the CPU picking rays in an axis view (#38) — **plus the wgpu viewport backend** (`gpu` feature): offscreen color+depth target (multi-sampled when supported), scene/grid/edge/gizmo pipelines, **a material texture array the scene pass samples per face — four map layers per vertex (diffuse, normal, specular, emissive) over three reserved identity layers, with the per-material specular colour/exponent and emissive colour riding the same vertex and the tangent frame read back from each fragment's own position and UVs**, **an ID pass that resolves exactly what the frame draws when picking — faces as triangles, edges as lines, vertices as points, through a click patch or a whole rectangle** (`pick.rs` holds the geometry/element table/patch maths), frame stats. |
@@ -304,16 +304,29 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
   *total* drag delta through `uv_editor::snap_uv` (the difference of rounded
   totals), not each frame's step — rounding steps would stall a slow drag
   before it moved at all.
-- **A loader bakes the file's placement into the vertices.** `LoadedScene`
-  carries no transforms and the app inserts every mesh node at the origin, so
-  each loader must apply what the file's own node tree says before it hands the
-  mesh over: COLLADA and FBX walk the node graph (a node's matrix or
-  translate/rotate/scale, inherited by its children) and glTF does the same
-  since #70. A glTF node's world transform multiplies its copy's positions,
-  turns its normals by the inverse transpose of the linear part and reverses
-  the corners of a mirroring copy's faces; one mesh may be placed by several
-  nodes, and a file with no scene graph falls back to the raw meshes at the
-  origin. Never assume a file's geometry arrives pre-placed.
+- **A loader bakes the file's placement into the vertices, through one
+  shared helper.** `LoadedScene` carries no transforms and the app inserts
+  every mesh node at the origin, so each loader must apply what the file's own
+  node tree says before it hands the mesh over: COLLADA and FBX walk the node
+  graph (a node's matrix or translate/rotate/scale, inherited by its children)
+  and glTF does the same. All three call `openforge_io::place_mesh`: positions
+  multiply by the transform, normals turn by the inverse transpose of its
+  linear part (a non-uniform scale must not tilt them) and a negative
+  determinant reverses each face's corners (a mirror must not turn the mesh
+  inside out); a singular linear part falls back to the authored normals. One
+  mesh may be placed by several nodes, and a file with no scene graph falls
+  back to the raw meshes at the origin. **Complete normals before placing**
+  (a computed normal must ride the placement, not be left as the placeholder a
+  rotation would turn). Never assume a file's geometry arrives pre-placed.
+- **A rig leaves with its skeleton.** `gltf::export_skinned` writes a rigged
+  character, not a static mesh: one glTF node per bone (TRS from the bind
+  pose, children from the parents), a `skin` naming them with the inverse of
+  each bind world as its inverse bind matrices, `JOINTS_0`/`WEIGHTS_0` per
+  vertex (four slots, zero-padded, an unweighted vertex rigid to the first
+  bone) and one animation per `BoneClip` — each bone's keys become LINEAR
+  translation/rotation/scale channels over a shared sorted time accessor. A
+  clip track naming a bone the skeleton lacks, or holding no finite key, is
+  dropped; nothing left to animate writes no animation.
 - **A file boundary gets a dialog, and the options only touch the maths.** The
   pickers (`Import…`, `Export selected as…`) no longer commit to the file as
   written: they park the chosen path in `PendingFile` and an options window
@@ -417,9 +430,9 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 ## 7. Current state & what's next
 
 **State:** every commit since baseline `2a201c8` is landed on `main`. Full
-workspace builds with **0 warnings**, **883 tests pass** (880 `#[test]`
-functions plus 3 doc-tests, 2 more ignored), CI green on all 3 platforms.
-Seventy work-streams are done — the engine layer from the **wgpu
+workspace builds with **0 warnings**, **894 tests pass** (891 `#[test]`
+functions plus 3 doc-tests, 2 more ignored).
+Seventy-two work-streams are done — the engine layer from the **wgpu
 viewport** (#1) through **textures end to end** (#11), then the application
 surface from **sub-object picking that matches the drawn frame** (#12)
 through **gizmo axes modes and a placed pivot** (#39), **boolean CSG that
@@ -428,8 +441,10 @@ editor that follows the 3D selection** (#42), **a workspace that remembers
 itself** (#43), **several viewports side by side** (#44), **find and replace
 by name** (#45), **a weight brush for the rig** (#46) and **an export that
 writes the object where it stands** (#47) and **the importers putting the
-objects where the file put them** (#48, #49) and **glTF that lands where the
-file put it** (#70), each narrated further down —
+objects where the file put them** (#48, #49), **glTF that lands where the
+file put it** (#70), **placement maths every loader shares** (#71) and **a
+rigged character leaving with its skeleton and clips** (#72), each narrated
+further down —
 plus a progress report:
 
 - **`scripts/progress.sh`** draws a progress bar per parity area and can
@@ -438,6 +453,44 @@ plus a progress report:
   because parity has no machine-checkable definition. Run it after every
   work-stream and re-score the area you touched.
 
+- **One placement maths for every loader (#71).** #70 taught the glTF loader
+  to place its meshes properly, but the same maths lived nowhere else: COLLADA
+  turned normals as plain vectors, so a node that stretched one axis tilted
+  every normal with it, and neither COLLADA nor FBX reversed a mirrored
+  copy's face corners, so a `scale: [-1,1,1]` node left its surface inside
+  out. The maths now lives once, in `openforge_io::place_mesh`, and all three
+  loaders call it. COLLADA builds its geometry in the file's own space now
+  (placement and the Z-up turn both go through the helper, the turn last, as
+  the file orders them) and FBX uses it in place of `Mesh::transform`. A
+  loader also completes a mesh's normals *before* placing it: once a
+  placeholder normal has been turned it no longer looks like one, so the
+  smooth normals would never have been computed (the glTF importer had the
+  same latent bug for a file without normals under a rotating node). **6
+  tests**: COLLADA and FBX each keep a diagonal normal perpendicular under a
+  5× Y stretch and each keep a mirrored triangle's faces facing out, and glTF
+  turns a file's computed normals by the node's own rotation.
+- **The rig leaves with the character (#72).** A file written from a rigged
+  mesh carried only the deformed triangles: no skeleton, no weights, no
+  animation, so a rigged character opened elsewhere was a static statue. In
+  `openforge-io`, `gltf::export_skinned` now writes the whole character — one
+  glTF node per bone (its bind-pose translation/rotation/scale and its
+  children from the parent links), a `skin` whose `joints` name those nodes
+  and whose `inverseBindMatrices` are the inverse of each bone's bind world,
+  `JOINTS_0`/`WEIGHTS_0` per vertex (the four strongest influences, padded, an
+  unweighted vertex rigid to the first bone) and one glTF animation per
+  `BoneClip`, each bone's keys becoming LINEAR translation, rotation and scale
+  channels over one sorted time accessor. A track naming a bone the skeleton
+  does not have, or holding no finite key, is dropped; a clip with nothing
+  left writes no animation; a skin with no bones, more than 65535 joints, or
+  weights that do not cover the mesh and skeleton is refused rather than
+  written broken. `.gltf` gets its external `.bin`, anything else a
+  self-contained GLB that the existing loader reads back. **8 tests**: the rig
+  and weights travel (nodes, joints, inverse bind matrices, four influence
+  slots summing to one), an unweighted vertex still follows a bone, a clip
+  becomes channels on the right bone with sorted times, missing bones and
+  empty clips write nothing, the skinned file still imports its geometry, and
+  three impossible skins are refused. The app's export dialog still writes a
+  plain mesh; handing it the live rig is the next step.
 - **glTF that lands where the file put it (#70).** The glTF loader read the
   `meshes` array and nothing else, so every object in a file arrived stacked at
   the origin: a car's four wheels, a character's two eyes and a prop's several

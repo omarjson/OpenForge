@@ -7,6 +7,7 @@ description = "Mesh import/export formats for OpenForge (OBJ, glTF/GLB, PLY, STL
 
 [dependencies]
 openforge-core = { path = "../openforge-core" }
+openforge-rig = { path = "../openforge-rig" }
 glam.workspace = true
 thiserror.workspace = true
 log.workspace = true
