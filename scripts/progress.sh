@@ -40,7 +40,7 @@ rust_loc=$(find crates -name '*.rs' -print0 | xargs -0 cat | wc -l | tr -d ' ')
 
 AREAS=$(cat <<'DATA'
 Data model (nodes, mesh, selection, undo, tools)|88|Engine
-Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII)|82|Engine
+Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII)|84|Engine
 Modeling ops (extrude, inset, bevel, mirror, weld, deformers)|80|Engine
 Boolean CSG|82|Engine
 Generators & algorithms (primitives, Catmull-Clark, noise, L-systems)|80|Engine
@@ -52,7 +52,7 @@ GPU viewport (depth, shading, grid, gizmo, multi-view)|95|UI
 Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking)|100|UI
 UV editor UI|81|UI
 Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, autosave recovery, workspace memory)|80|UI
-Import/export UX|78|UI
+Import/export UX|79|UI
 Plugin / service host|64|UI
 Game tooling (LOD, dummies/TXD, vehicles)|40|UI
 DATA

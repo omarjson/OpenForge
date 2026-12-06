@@ -4,10 +4,17 @@
 //! POSITION/NORMAL/TEXCOORD_0 attributes, indexed triangle primitives, and the
 //! GLB binary container. It intentionally covers the common subset needed to
 //! round-trip geometry rather than the entire spec.
+//!
+//! The scene graph is read too: a file's `nodes` carry a matrix or a
+//! translation/rotation/scale, children inherit their parent's, and one mesh
+//! may be placed by several nodes. The transform is baked into the vertices (as
+//! the COLLADA and FBX loaders do), so an imported model lands where the file
+//! put it.
 
 use crate::{finalize_mesh, IoError, IoResult, LoadedScene, MeshData};
+use glam::Mat3;
 use openforge_core::mesh::{Corner, Face, Mesh};
-use openforge_core::{Vec2, Vec3};
+use openforge_core::{Mat4, Quat, Vec2, Vec3};
 use std::fs;
 use std::path::Path;
 
@@ -176,7 +183,9 @@ fn build_from_gltf(json_text: &str, embedded_bin: Option<&[u8]>, base: Option<&P
     };
 
     let meshes_dom = dom.get("meshes").and_then(|d| d.as_arr()).unwrap_or(&[]);
-    let mut meshes: Vec<MeshData> = Vec::new();
+    // Each mesh is built once, untransformed; the scene graph then places it.
+    let mut built: Vec<(Mesh, Option<String>)> = Vec::new();
+    let mut mesh_names: Vec<String> = Vec::new();
     let mut materials: Vec<String> = Vec::new();
     let mats = dom.get("materials").and_then(|d| d.as_arr()).unwrap_or(&[]);
     for m in mats {
@@ -263,13 +272,226 @@ fn build_from_gltf(json_text: &str, embedded_bin: Option<&[u8]>, base: Option<&P
                 used_material = materials.get(mat_index as usize).cloned();
             }
         }
-        meshes.push(MeshData { name: mesh_name, mesh: finalize_mesh(combined), material: used_material });
+        mesh_names.push(mesh_name);
+        built.push((combined, used_material));
     }
 
-    if meshes.is_empty() {
+    if built.is_empty() {
         return Err(IoError::Parse { format: "gltf", message: "no mesh primitives found".into() });
     }
+
+    let placements = placed_meshes(&dom);
+    let mut meshes: Vec<MeshData> = Vec::new();
+    if placements.is_empty() {
+        // A file with geometry but no scene graph still loads, at the origin,
+        // as it always has.
+        for (index, (mesh, material)) in built.into_iter().enumerate() {
+            meshes.push(MeshData {
+                name: mesh_names[index].clone(),
+                mesh: finalize_mesh(mesh),
+                material,
+            });
+        }
+    } else {
+        for placement in placements {
+            // A node naming a mesh the file does not have places nothing.
+            let Some((mesh, material)) = built.get(placement.mesh) else {
+                continue;
+            };
+            let mut mesh = mesh.clone();
+            place_mesh(&mut mesh, placement.world);
+            meshes.push(MeshData {
+                name: placement
+                    .name
+                    .unwrap_or_else(|| mesh_names[placement.mesh].clone()),
+                mesh: finalize_mesh(mesh),
+                material: material.clone(),
+            });
+        }
+        if meshes.is_empty() {
+            return Err(IoError::Parse {
+                format: "gltf",
+                message: "no scene node places a mesh this file has".into(),
+            });
+        }
+    }
     Ok(LoadedScene { meshes, materials })
+}
+
+/// One node's placement of a mesh: which mesh, where the node tree puts it, and
+/// the name the node gives the object.
+struct Placement {
+    mesh: usize,
+    world: Mat4,
+    name: Option<String>,
+}
+
+/// Every node that places a mesh, in scene order, with the world transform the
+/// node tree puts it through.
+fn placed_meshes(dom: &Dom) -> Vec<Placement> {
+    let nodes = dom.get("nodes").and_then(|d| d.as_arr()).unwrap_or(&[]);
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    for root in scene_roots(dom, nodes) {
+        walk_node(nodes, root, Mat4::IDENTITY, &mut path, &mut out);
+    }
+    out
+}
+
+/// The scene's root nodes. A file may name its default scene, list scenes, or
+/// write no scene graph at all; with no scenes the nodes nothing parents are the
+/// roots, so a file that only writes nodes still places its geometry.
+fn scene_roots(dom: &Dom, nodes: &[Dom]) -> Vec<usize> {
+    let scenes = dom.get("scenes").and_then(|d| d.as_arr()).unwrap_or(&[]);
+    if !scenes.is_empty() {
+        let index = dom.get("scene").and_then(|d| d.as_u64()).unwrap_or(0) as usize;
+        let scene = scenes.get(index).or_else(|| scenes.first());
+        return node_indices(scene.and_then(|scene| scene.get("nodes")));
+    }
+    let mut parented = vec![false; nodes.len()];
+    for node in nodes {
+        for child in node_indices(node.get("children")) {
+            if let Some(slot) = parented.get_mut(child) {
+                *slot = true;
+            }
+        }
+    }
+    (0..nodes.len()).filter(|&index| !parented[index]).collect()
+}
+
+fn node_indices(dom: Option<&Dom>) -> Vec<usize> {
+    dom.and_then(|d| d.as_arr())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_u64())
+                .map(|index| index as usize)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn walk_node(nodes: &[Dom], index: usize, parent: Mat4, path: &mut Vec<usize>, out: &mut Vec<Placement>) {
+    // A file whose node graph loops would otherwise walk forever: a node is
+    // never its own ancestor.
+    if path.contains(&index) || path.len() > 64 {
+        return;
+    }
+    let Some(node) = nodes.get(index) else {
+        return;
+    };
+    let world = parent * node_transform(node);
+    if let Some(mesh) = node.get("mesh").and_then(|d| d.as_u64()) {
+        out.push(Placement {
+            mesh: mesh as usize,
+            world,
+            name: node.get("name").and_then(|d| d.as_str()).map(str::to_string),
+        });
+    }
+    path.push(index);
+    for child in node_indices(node.get("children")) {
+        walk_node(nodes, child, world, path, out);
+    }
+    path.pop();
+}
+
+/// A node's own transform: its `matrix` when the file writes one, else its
+/// translation, rotation (a quaternion) and scale, composed T·R·S as the spec
+/// orders them. A field the file leaves out is the identity, and a value that
+/// could not be a transform (a `matrix` that is not 16 numbers, a zero-length
+/// rotation, a non-finite component) falls back rather than poisoning every
+/// vertex.
+fn node_transform(node: &Dom) -> Mat4 {
+    if let Some(cols) = node.get("matrix").and_then(|d| d.as_arr()) {
+        if cols.len() == 16 {
+            let mut array = [0.0f32; 16];
+            let mut complete = true;
+            for (slot, value) in array.iter_mut().zip(cols) {
+                match value.as_f64() {
+                    Some(n) => *slot = n as f32,
+                    None => complete = false,
+                }
+            }
+            let matrix = Mat4::from_cols_array(&array);
+            if complete && matrix.is_finite() {
+                return matrix;
+            }
+        }
+    }
+    let mut m = Mat4::IDENTITY;
+    if let Some(t) = vector3(node.get("translation")) {
+        m = m * Mat4::from_translation(t);
+    }
+    if let Some(q) = quaternion(node.get("rotation")) {
+        m = m * Mat4::from_quat(q);
+    }
+    if let Some(s) = vector3(node.get("scale")) {
+        m = m * Mat4::from_scale(s);
+    }
+    m
+}
+
+fn vector3(dom: Option<&Dom>) -> Option<Vec3> {
+    let items = dom?.as_arr()?;
+    if items.len() < 3 {
+        return None;
+    }
+    let mut components = [0.0f32; 3];
+    for (slot, item) in components.iter_mut().zip(items) {
+        *slot = item.as_f64()? as f32;
+    }
+    let vector = Vec3::from_array(components);
+    vector.is_finite().then_some(vector)
+}
+
+fn quaternion(dom: Option<&Dom>) -> Option<Quat> {
+    let items = dom?.as_arr()?;
+    if items.len() < 4 {
+        return None;
+    }
+    let mut components = [0.0f32; 4];
+    for (slot, item) in components.iter_mut().zip(items) {
+        *slot = item.as_f64()? as f32;
+    }
+    let q = Quat::from_xyzw(components[0], components[1], components[2], components[3]);
+    (q.is_finite() && q.length_squared() > f32::EPSILON).then(|| q.normalize())
+}
+
+/// Bake a node's world transform into a mesh: positions move, normals turn by
+/// the inverse transpose (so a non-uniform scale still leaves them
+/// perpendicular to the surface), and a mirroring transform reverses each
+/// face's corners so its outside stays outside.
+fn place_mesh(mesh: &mut Mesh, world: Mat4) {
+    let linear = Mat3::from_mat4(world);
+    let determinant = linear.determinant();
+    let normal_matrix = if determinant.abs() > 1e-12 {
+        linear.inverse().transpose()
+    } else {
+        // A flattened node (a zero scale) leaves nothing to invert; the
+        // authored normals are the best answer left.
+        Mat3::IDENTITY
+    };
+    if world != Mat4::IDENTITY {
+        for position in &mut mesh.positions {
+            *position = world.transform_point3(*position);
+        }
+        for normal in &mut mesh.normals {
+            let turned = normal_matrix * *normal;
+            *normal = if turned.length_squared() > 0.0 {
+                turned.normalize()
+            } else {
+                Vec3::ZERO
+            };
+        }
+        if determinant < 0.0 {
+            for face in &mut mesh.faces {
+                face.corners.reverse();
+            }
+        }
+    }
 }
 
 fn size_of_component(ctype: u16) -> usize {
@@ -325,6 +547,11 @@ pub fn export(path: &Path, data: &MeshData) -> IoResult<()> {
 fn build_glb(data: &MeshData) -> IoResult<Vec<u8>> {
     // GLB: buffer 0 has no uri; it maps to the BIN chunk.
     let (json, bin) = build_gltf_pair(data, None)?;
+    Ok(assemble_glb(json, bin))
+}
+
+/// Wrap a glTF JSON document and its binary buffer in the GLB container.
+fn assemble_glb(json: String, bin: Vec<u8>) -> Vec<u8> {
     let mut json_bytes = json.into_bytes();
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
@@ -344,7 +571,7 @@ fn build_glb(data: &MeshData) -> IoResult<Vec<u8>> {
     out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
     out.extend_from_slice(&bin_bytes);
-    Ok(out)
+    out
 }
 
 /// Build the glTF JSON and binary buffer. `buffer_uri` is `Some` for an
@@ -655,6 +882,184 @@ mod tests {
     fn base64_round_trip() {
         let decoded = b64_decode("aGVsbG8=").unwrap();
         assert_eq!(decoded, b"hello");
+    }
+
+    /// A GLB holding one triangle at `(0,0,0) (1,0,0) (0,1,0)`, completed by
+    /// the node graph and scene the test supplies.
+    fn placed_glb(nodes: &str, scenes: &str, extra: &str) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for corner in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for component in corner {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for index in [0u32, 1, 2] {
+            bin.extend_from_slice(&index.to_le_bytes());
+        }
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"#,
+                r#""buffers":[{{"byteLength":{len}}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},"#,
+                r#"{{"buffer":0,"byteOffset":36,"byteLength":12}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},"#,
+                r#"{{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}],"#,
+                r#""meshes":[{{"name":"tri","primitives":[{{"attributes":{{"POSITION":0}},"#,
+                r#""indices":1}}]}}],"nodes":{nodes},"scenes":{scenes}{extra}}}"#
+            ),
+            len = bin.len(),
+            nodes = nodes,
+            scenes = scenes,
+            extra = extra
+        );
+        assemble_glb(json, bin)
+    }
+
+    fn assert_near(a: Vec3, b: Vec3) {
+        assert!(
+            (a - b).length() < 1e-5,
+            "expected {b:?}, got {a:?}"
+        );
+    }
+
+    #[test]
+    fn a_node_translation_places_its_mesh() {
+        let glb = placed_glb(
+            r#"[{"mesh":0,"name":"placed","translation":[2.0,3.0,4.0]}]"#,
+            r#"[{"nodes":[0]}]"#,
+            r#","scene":0"#,
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_eq!(loaded.meshes[0].name, "placed");
+        assert_near(loaded.meshes[0].mesh.positions[0], Vec3::new(2.0, 3.0, 4.0));
+        assert_near(loaded.meshes[0].mesh.positions[1], Vec3::new(3.0, 3.0, 4.0));
+    }
+
+    #[test]
+    fn a_nodes_rotation_and_scale_are_applied_in_order() {
+        // A quarter turn about Z, then a uniform scale of 2.
+        let glb = placed_glb(
+            r#"[{"mesh":0,"rotation":[0.0,0.0,0.7071068,0.7071068],"scale":[2.0,2.0,2.0]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        assert_near(mesh.positions[1], Vec3::new(0.0, 2.0, 0.0));
+        assert_near(mesh.positions[2], Vec3::new(-2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_matrix_wins_over_the_trs_fields() {
+        // Column-major: the translation lives in the last column.
+        let glb = placed_glb(
+            r#"[{"mesh":0,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,5,6,7,1],"translation":[9,9,9]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_near(loaded.meshes[0].mesh.positions[0], Vec3::new(5.0, 6.0, 7.0));
+    }
+
+    #[test]
+    fn a_child_inherits_its_parents_placement() {
+        let glb = placed_glb(
+            r#"[{"translation":[1.0,0.0,0.0],"children":[1]},{"mesh":0,"translation":[0.0,2.0,0.0]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_near(loaded.meshes[0].mesh.positions[0], Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn one_mesh_can_be_placed_by_several_nodes() {
+        let glb = placed_glb(
+            r#"[{"mesh":0,"name":"A"},{"mesh":0,"name":"B","translation":[10.0,0.0,0.0]}]
+"#,
+            r#"[{"nodes":[0,1]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_eq!(loaded.meshes.len(), 2);
+        assert_eq!(loaded.meshes[0].name, "A");
+        assert_eq!(loaded.meshes[1].name, "B");
+        assert_near(loaded.meshes[0].mesh.positions[1], Vec3::new(1.0, 0.0, 0.0));
+        assert_near(loaded.meshes[1].mesh.positions[1], Vec3::new(11.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_file_without_a_scene_loads_its_meshes_at_the_origin() {
+        let glb = placed_glb("[]", "[]", "");
+        let loaded = import_bytes(&glb).unwrap();
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_eq!(loaded.meshes[0].name, "tri");
+        assert_near(loaded.meshes[0].mesh.positions[0], Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_mirrored_node_keeps_its_faces_facing_out() {
+        let glb = placed_glb(
+            r#"[{"mesh":0,"scale":[-1.0,1.0,1.0]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        let mesh = &loaded.meshes[0].mesh;
+        // The file has no normals, so they are computed from the faces: the
+        // mirrored triangle still faces +Z only if its winding was reversed.
+        assert!(mesh.normals[0].z > 0.9, "normal {:?}", mesh.normals[0]);
+    }
+
+    #[test]
+    fn a_looping_node_graph_terminates() {
+        let glb = placed_glb(
+            r#"[{"translation":[1.0,0.0,0.0],"children":[1]},{"mesh":0,"children":[0]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_near(loaded.meshes[0].mesh.positions[0], Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_node_naming_a_missing_mesh_places_nothing() {
+        let partial = placed_glb(
+            r#"[{"mesh":9},{"mesh":0}]
+"#,
+            r#"[{"nodes":[0,1]}]"#,
+            "",
+        );
+        assert_eq!(import_bytes(&partial).unwrap().meshes.len(), 1);
+
+        let nothing = placed_glb(
+            r#"[{"mesh":9}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        assert!(import_bytes(&nothing).is_err());
+    }
+
+    #[test]
+    fn a_transform_that_cannot_be_one_falls_back() {
+        // A zero-length rotation is the identity, and a `matrix` of the wrong
+        // length gives way to the TRS fields.
+        let glb = placed_glb(
+            r#"[{"mesh":0,"rotation":[0,0,0,0],"matrix":[1,2],"translation":[1.0,0.0,0.0]}]
+"#,
+            r#"[{"nodes":[0]}]"#,
+            "",
+        );
+        let loaded = import_bytes(&glb).unwrap();
+        assert_near(loaded.meshes[0].mesh.positions[1], Vec3::new(2.0, 0.0, 0.0));
     }
 
     #[test]

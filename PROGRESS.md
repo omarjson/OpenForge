@@ -7,7 +7,7 @@ OpenForge — progress toward ZModeler parity
 
 ENGINE
   Data model (nodes, mesh, selection, undo, tools)     █████████████████░░░  88%
-  Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII) ████████████████░░░░  82%
+  Standard format IO (OBJ, glTF/GLB, PLY, STL, COLLADA, OFF, FBX ASCII) ████████████████░░░░  84%
   Modeling ops (extrude, inset, bevel, mirror, weld, deformers) ████████████████░░░░  80%
   Boolean CSG                                          ████████████████░░░░  82%
   Generators & algorithms (primitives, Catmull-Clark, noise, L-systems) ████████████████░░░░  80%
@@ -21,14 +21,14 @@ APPLICATION SURFACE
   Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking) ████████████████████ 100%
   UV editor UI                                         ████████████████░░░░  81%
   Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, autosave recovery, workspace memory) ████████████████░░░░  80%
-  Import/export UX                                     ███████████████░░░░░  78%
+  Import/export UX                                     ███████████████░░░░░  79%
   Plugin / service host                                ████████████░░░░░░░░  64%
   Game tooling (LOD, dummies/TXD, vehicles)            ████████░░░░░░░░░░░░  40%
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  81%
 
-Measured from the repo: 13 crates · 870 test fns · 53,210 lines of Rust
-Exact mean of the curated area scores: 81.4% (sum 1303 over 16 areas)
+Measured from the repo: 13 crates · 880 test fns · 53,615 lines of Rust
+Exact mean of the curated area scores: 81.6% (sum 1306 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 

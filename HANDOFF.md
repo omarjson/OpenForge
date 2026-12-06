@@ -42,12 +42,12 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 - CI: `gh run list --repo omarjson/OpenForge`; each run is ~3–5 min across 7
   jobs. Watch with `gh run watch <id> --repo omarjson/OpenForge --exit-status`.
 
-## 4. Repo layout — 13 crates (870 `#[test]` fns; 873 tests pass, 2 doc-tests ignored)
+## 4. Repo layout — 13 crates (880 `#[test]` fns; 883 tests pass, 2 doc-tests ignored)
 
 | Crate | Tests | Purpose |
 |-------|-------|---------|
 | `openforge-core` | 59 | `Mesh` (including its marked UV seams: `mark_seam`/`clear_seams`/`is_seam`, stored sorted and saved with the mesh), `Scene`, nodes, selection, undo (a stack generic over its snapshot, so the app restores a scene and its clip library together), tools. The data model. `uv_sphere` carries spherical UVs; **`Mesh::edges()` is the one edge enumeration** the whole app numbers edges by, `Selection::selected_faces` is the one face-set read (it answers only at the face level — an edge index is not a face index), **`selected_element_node` is the one answer to which node a sub-object selection belongs to** (Local gizmo axes fall back to it when nothing but sub-objects is selected), and **`subselect` holds the Select menu's maths** (all/invert/grow/shrink plus the edge loop/ring walks) on that same edge list. `Node::lod` is the one game tag (untagged by default). `Transform::euler_degrees`/`set_euler_degrees` are the one XYZ-Euler view of a rotation the panels edit through. |
-| `openforge-io` | 41 | Import/export: OBJ, glTF/GLB, PLY, STL, COLLADA (a hand-written XML subset reader), OFF and FBX ASCII (a hand-written reader for the FBX text schema — node tree, complement-closed n-gons, the normal/UV/material layers — plus a writer for the same subset). |
+| `openforge-io` | 51 | Import/export: OBJ, glTF/GLB, PLY, STL, COLLADA (a hand-written XML subset reader), OFF and FBX ASCII (a hand-written reader for the FBX text schema — node tree, complement-closed n-gons, the normal/UV/material layers — plus a writer for the same subset). **Every loader bakes the file's placement into the vertices**, and glTF now reads the scene graph too: each node's `matrix` or translation/rotation/scale, inherited down the tree, one mesh placeable by several nodes, and the scene's roots picked from `scenes`/`scene` (or the unparented nodes when a file writes none). |
 | `openforge-ops` | 19 | `MeshOps` extension trait: bevel, bridge, mirror, triangulate, flip, delete_edges, edge_loops, ring, **taper/twist/bend deformers**, and **grid-cluster decimation** (`decimate_clustered`) for LOD chains. |
 | `openforge-materials` | 67 | Phong/Lambert materials, colours, `Texture` (+ `resized` for shared-size texture arrays), and the **four map kinds** (`MapKind::Diffuse`/`Normal`/`Specular`/`Emissive` as `Material` fields with `map`/`set_map`). `maps.rs` is the sampler of record — `MapTexels::sample`/`IDENTITY`, `tangent_frame` (a frame from a triangle's positions and UVs alone), `apply_normal_map` — and `shading.rs` holds `shade_surface`, **the one Phong surface the CPU painter and the GPU shader both mirror**. `bake::bake_mesh` rasterises a mesh's faces in UV space and shades every covered texel into a new `Texture` — the material's maps and the viewport shading mode, written into the layout the UVs already use. `Texture::encode_png` and `MaterialLibrary::save_texture_to_file` write a texture out as a PNG, which is how a bake leaves the app. |
 | `openforge-render` | 105 | Camera/vertex/uniform plumbing — the orbit camera also carries the **orthographic** projection and its own up vector, which is what makes the GPU image agree with the CPU picking rays in an axis view (#38) — **plus the wgpu viewport backend** (`gpu` feature): offscreen color+depth target (multi-sampled when supported), scene/grid/edge/gizmo pipelines, **a material texture array the scene pass samples per face — four map layers per vertex (diffuse, normal, specular, emissive) over three reserved identity layers, with the per-material specular colour/exponent and emissive colour riding the same vertex and the tangent frame read back from each fragment's own position and UVs**, **an ID pass that resolves exactly what the frame draws when picking — faces as triangles, edges as lines, vertices as points, through a click patch or a whole rectangle** (`pick.rs` holds the geometry/element table/patch maths), frame stats. |
@@ -304,6 +304,16 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
   *total* drag delta through `uv_editor::snap_uv` (the difference of rounded
   totals), not each frame's step — rounding steps would stall a slow drag
   before it moved at all.
+- **A loader bakes the file's placement into the vertices.** `LoadedScene`
+  carries no transforms and the app inserts every mesh node at the origin, so
+  each loader must apply what the file's own node tree says before it hands the
+  mesh over: COLLADA and FBX walk the node graph (a node's matrix or
+  translate/rotate/scale, inherited by its children) and glTF does the same
+  since #70. A glTF node's world transform multiplies its copy's positions,
+  turns its normals by the inverse transpose of the linear part and reverses
+  the corners of a mirroring copy's faces; one mesh may be placed by several
+  nodes, and a file with no scene graph falls back to the raw meshes at the
+  origin. Never assume a file's geometry arrives pre-placed.
 - **A file boundary gets a dialog, and the options only touch the maths.** The
   pickers (`Import…`, `Export selected as…`) no longer commit to the file as
   written: they park the chosen path in `PendingFile` and an options window
@@ -407,9 +417,9 @@ export PATH="$HOME/bin:$PATH"          # gh CLI (v2.102.0), already authed as om
 ## 7. Current state & what's next
 
 **State:** every commit since baseline `2a201c8` is landed on `main`. Full
-workspace builds with **0 warnings**, **873 tests pass** (870 `#[test]`
+workspace builds with **0 warnings**, **883 tests pass** (880 `#[test]`
 functions plus 3 doc-tests, 2 more ignored), CI green on all 3 platforms.
-Sixty-nine work-streams are done — the engine layer from the **wgpu
+Seventy work-streams are done — the engine layer from the **wgpu
 viewport** (#1) through **textures end to end** (#11), then the application
 surface from **sub-object picking that matches the drawn frame** (#12)
 through **gizmo axes modes and a placed pivot** (#39), **boolean CSG that
@@ -418,7 +428,8 @@ editor that follows the 3D selection** (#42), **a workspace that remembers
 itself** (#43), **several viewports side by side** (#44), **find and replace
 by name** (#45), **a weight brush for the rig** (#46) and **an export that
 writes the object where it stands** (#47) and **the importers putting the
-objects where the file put them** (#48, #49), each narrated further down —
+objects where the file put them** (#48, #49) and **glTF that lands where the
+file put it** (#70), each narrated further down —
 plus a progress report:
 
 - **`scripts/progress.sh`** draws a progress bar per parity area and can
@@ -427,6 +438,32 @@ plus a progress report:
   because parity has no machine-checkable definition. Run it after every
   work-stream and re-score the area you touched.
 
+- **glTF that lands where the file put it (#70).** The glTF loader read the
+  `meshes` array and nothing else, so every object in a file arrived stacked at
+  the origin: a car's four wheels, a character's two eyes and a prop's several
+  copies all collapsed into one place. It now reads the scene graph the way the
+  COLLADA and FBX loaders already did — each node's `matrix`, or its
+  translation, rotation and scale composed T·R·S, inherited down the tree, with
+  the scene's roots taken from `scenes`/`scene` and the unparented nodes when a
+  file writes no scene — and bakes each node's world transform into the copy of
+  the mesh it places, so one mesh can be instanced by several nodes and every
+  copy arrives named for its node. Normals turn by the inverse transpose of the
+  linear part, so a non-uniform scale still leaves them perpendicular to the
+  surface, and a mirroring transform reverses each face's corners so the
+  outside stays outside (the computed normals of a `scale: [-1,1,1]` copy still
+  point away from the triangle). Degenerate input cannot poison a model: a
+  `matrix` that is not 16 numbers falls back to the TRS fields, a zero-length
+  rotation and a non-finite component fall back to the identity, a node whose
+  graph loops back on itself is walked once, a node naming a mesh the file does
+  not have places nothing, and a file with no scene graph at all still loads at
+  the origin as it always has. **10 tests**: a translation places its mesh (and
+  the node names the object), a quarter turn and a scale compose in the spec's
+  order, a `matrix` wins over the TRS fields, a child inherits its parent, one
+  mesh is placed twice at two places with two names, a file without a scene
+  loads at the origin, a mirrored node keeps its faces facing out, a looping
+  node graph terminates at one placement, a node naming a missing mesh places
+  nothing (and a file where every node does is an error), and a transform that
+  cannot be one falls back.
 - **Autosave, and getting the work back (#69).** Unsaved edits were only as
   safe as the disk they had not reached: a crash, a power cut or a kill lost
   everything since the last save. Once a document has a project file and edits
