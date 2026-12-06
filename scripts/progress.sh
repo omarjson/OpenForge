@@ -51,7 +51,7 @@ UV math (project, unwrap, pack, edits)|94|Engine
 GPU viewport (depth, shading, grid, gizmo, multi-view)|95|UI
 Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking)|100|UI
 UV editor UI|81|UI
-Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory)|79|UI
+Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, autosave recovery, workspace memory)|80|UI
 Import/export UX|78|UI
 Plugin / service host|64|UI
 Game tooling (LOD, dummies/TXD, vehicles)|40|UI

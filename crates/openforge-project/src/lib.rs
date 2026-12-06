@@ -50,7 +50,7 @@ use openforge_core::scene::Scene;
 use openforge_core::{NodeId, Vec3};
 use openforge_materials::MaterialLibrary;
 use openforge_rig::{Skeleton, SkinWeights};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The `format` field every project file starts with.
 pub const FORMAT: &str = "openforge-project";
@@ -58,6 +58,24 @@ pub const FORMAT: &str = "openforge-project";
 pub const FORMAT_VERSION: u32 = 2;
 /// The file extension the app's dialogs offer (without the dot).
 pub const EXTENSION: &str = "ofproj";
+
+/// The suffix an autosave adds to its project's file name:
+/// `scene.ofproj` is autosaved as `scene.ofproj.autosave`.
+pub const AUTOSAVE_SUFFIX: &str = "autosave";
+
+/// Where the autosave beside `project` lives: the project's own name with
+/// [`AUTOSAVE_SUFFIX`] appended, in the same directory.
+///
+/// A sibling file rather than a hidden directory, so it is found next to the
+/// file it belongs to and a copy of the project carries its autosave along.
+pub fn autosave_path(project: &Path) -> PathBuf {
+    let mut name = project
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{AUTOSAVE_SUFFIX}"));
+    project.with_file_name(name)
+}
 
 /// Why a project file could not be saved or opened.
 #[derive(Debug, thiserror::Error)]
@@ -177,6 +195,37 @@ impl Project {
     /// Read the document at `path`.
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
         Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    /// Write this document as the autosave beside `project`, returning the
+    /// path it landed at (`project` itself need not exist).
+    pub fn save_autosave(&self, project: &Path) -> Result<PathBuf, ProjectError> {
+        let path = autosave_path(project);
+        self.save(&path)?;
+        Ok(path)
+    }
+
+    /// The autosave beside `project`, when there is one.
+    ///
+    /// `Ok(None)` means there is nothing to recover; a file that is there but
+    /// unreadable is an error, so the caller can tell the user rather than
+    /// quietly drop their work.
+    pub fn load_autosave(project: &Path) -> Result<Option<Self>, ProjectError> {
+        let path = autosave_path(project);
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::load(&path).map(Some)
+    }
+
+    /// Delete the autosave beside `project`; one that is already gone is not an
+    /// error.
+    pub fn discard_autosave(project: &Path) -> Result<(), ProjectError> {
+        match std::fs::remove_file(autosave_path(project)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// What the file holds, as counts — what the app's status line says
@@ -779,5 +828,75 @@ mod tests {
         scene.remove_subtree(id);
         assert_eq!(captured.scene.node_count(), 1);
         assert!(captured.to_json().unwrap().contains("\"G\""));
+    }
+
+    #[test]
+    fn an_autosave_sits_beside_the_project_it_belongs_to() {
+        assert_eq!(
+            autosave_path(Path::new("/scenes/fox.ofproj")),
+            PathBuf::from("/scenes/fox.ofproj.autosave")
+        );
+        // A bare name has no directory, so the autosave stays beside it.
+        assert_eq!(
+            autosave_path(Path::new("fox.ofproj")),
+            PathBuf::from("fox.ofproj.autosave")
+        );
+        // A path with no file name at all still gets a usable autosave name.
+        assert_eq!(
+            autosave_path(Path::new("")),
+            PathBuf::from(format!(".{AUTOSAVE_SUFFIX}"))
+        );
+    }
+
+    #[test]
+    fn an_autosave_round_trips_without_writing_the_project_file() {
+        let project_path = temp_path("ofproj");
+        std::fs::remove_file(&project_path).ok();
+        let original = rich_project();
+
+        let autosave = original.save_autosave(&project_path).unwrap();
+        assert_eq!(autosave, autosave_path(&project_path));
+        assert!(
+            !project_path.exists(),
+            "an autosave must not pass for the project itself"
+        );
+
+        let loaded = Project::load_autosave(&project_path)
+            .unwrap()
+            .expect("the autosave is there");
+        assert!(loaded.scene.content_eq(&original.scene));
+        assert_eq!(loaded.summary(), original.summary());
+        std::fs::remove_file(&autosave).ok();
+    }
+
+    #[test]
+    fn a_missing_autosave_is_nothing_to_recover_and_discarding_is_quiet() {
+        let project_path = temp_path("ofproj");
+        let autosave = autosave_path(&project_path);
+        std::fs::remove_file(&autosave).ok();
+        assert!(Project::load_autosave(&project_path).unwrap().is_none());
+        // Discarding one that was never written is a no-op, not a failure.
+        Project::discard_autosave(&project_path).unwrap();
+
+        rich_project().save_autosave(&project_path).unwrap();
+        assert!(autosave.exists());
+        Project::discard_autosave(&project_path).unwrap();
+        assert!(!autosave.exists(), "discarding removes the autosave");
+        assert!(Project::load_autosave(&project_path).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_broken_autosave_is_reported_rather_than_ignored_or_deleted() {
+        let project_path = temp_path("ofproj");
+        let autosave = autosave_path(&project_path);
+        std::fs::write(&autosave, "not a project at all").unwrap();
+
+        let error = Project::load_autosave(&project_path).unwrap_err();
+        assert!(matches!(error, ProjectError::Json(_)), "{error}");
+        assert!(
+            autosave.exists(),
+            "a file the app cannot read is left for the user, not thrown away"
+        );
+        std::fs::remove_file(&autosave).ok();
     }
 }

@@ -54,6 +54,10 @@ use std::sync::Arc;
 const SPIN_SECONDS: f64 = 2.0;
 const SPIN_STEPS: u32 = 4;
 
+/// How long a document may hold unsaved edits before they are written to the
+/// autosave beside its project file, in seconds of the app's own frame clock.
+const AUTOSAVE_INTERVAL_SECS: f64 = 30.0;
+
 /// The game-model report over a set of nodes: mesh nodes and triangles per LOD
 /// level, with the untagged pile first — the budget a game model is judged by.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -321,6 +325,12 @@ pub struct OpenForgeApp {
     /// Whether the document holds edits that are not in a file yet: the
     /// title's star, and what the discard guard asks about.
     modified: bool,
+    /// When the next autosave is due, on the frame clock (`InputState::time`);
+    /// infinite when there is nothing unsaved to write.
+    autosave_due: f64,
+    /// Whether the last autosave failed, so a failing write says so once
+    /// instead of every interval.
+    autosave_failed: bool,
     /// The title the window was last handed, so a change is sent once.
     window_title: Option<String>,
     /// An action the discard guard is holding until the user answers.
@@ -524,6 +534,8 @@ impl OpenForgeApp {
             ),
             current_file: None,
             modified: false,
+            autosave_due: f64::INFINITY,
+            autosave_failed: false,
             window_title: None,
             pending_guard: None,
             tris: Vec::new(),
@@ -1726,12 +1738,12 @@ impl OpenForgeApp {
     // the clips — in one file (see `openforge-project`). Import/export move
     // *meshes* through the plugin registry; these move the document.
 
-    /// Save the document to `path` and remember it as the current project.
-    fn save_project_to(&mut self, path: PathBuf) {
+    /// The document exactly as a file would hold it right now: the scene, the
+    /// material library and the clips, plus the rig when there is one — the
+    /// skeleton with its current pose, the weights, the bind positions and the
+    /// node it drives.
+    fn project_snapshot(&self) -> Project {
         let mut project = Project::from_parts(&self.scene, &self.materials, self.anim.library());
-        // The rig rides along when there is one: the skeleton with its
-        // current pose, the weights, the bind positions, and the node it
-        // drives.
         project.rig = self.rig_skeleton.as_ref().map(|skeleton| ProjectRig {
             skeleton: skeleton.clone(),
             weights: self
@@ -1741,8 +1753,24 @@ impl OpenForgeApp {
             bind: self.rig_bind.clone(),
             node: self.rig_node,
         });
+        project
+    }
+
+    /// Save the document to `path` and remember it as the current project.
+    fn save_project_to(&mut self, path: PathBuf) {
+        let project = self.project_snapshot();
         match project.save(&path) {
             Ok(()) => {
+                // The edits are in the real file now, so the autosave beside it
+                // has nothing left to rescue.
+                if let Err(error) = Project::discard_autosave(&path) {
+                    log::warn!(
+                        "could not remove the autosave beside {}: {error}",
+                        path.display()
+                    );
+                }
+                self.autosave_due = f64::INFINITY;
+                self.autosave_failed = false;
                 self.status = format!(
                     "Saved project to {} ({}).",
                     Self::file_label(&path),
@@ -1755,6 +1783,51 @@ impl OpenForgeApp {
             Err(error) => {
                 self.status =
                     format!("Could not save project to {}: {error}.", Self::file_label(&path));
+            }
+        }
+    }
+
+    /// Write unsaved edits to the autosave beside the project file when one is
+    /// due, and reschedule. `now` is the frame clock's own time.
+    ///
+    /// Nothing is written for a document that has never been saved (there is
+    /// no file to sit beside), and the first look at an edit only schedules
+    /// the write, so a quick save is never preceded by a stray autosave. A
+    /// failed write is reported once and retried at the next interval; a
+    /// successful one is silent, because the title's star already says the
+    /// document is not in its file yet.
+    fn tick_autosave(&mut self, now: f64) {
+        if !self.modified {
+            self.autosave_due = f64::INFINITY;
+            self.autosave_failed = false;
+            return;
+        }
+        let Some(path) = self.current_file.clone() else {
+            self.autosave_due = f64::INFINITY;
+            return;
+        };
+        if self.autosave_due.is_infinite() {
+            self.autosave_due = now + AUTOSAVE_INTERVAL_SECS;
+            return;
+        }
+        if now < self.autosave_due {
+            return;
+        }
+        self.autosave_due = now + AUTOSAVE_INTERVAL_SECS;
+        match self.project_snapshot().save_autosave(&path) {
+            Ok(_) => self.autosave_failed = false,
+            Err(error) => {
+                log::warn!(
+                    "could not autosave beside {}: {error}",
+                    path.display()
+                );
+                if !self.autosave_failed {
+                    self.autosave_failed = true;
+                    self.status = format!(
+                        "Could not autosave beside {}: {error}.",
+                        Self::file_label(&path)
+                    );
+                }
             }
         }
     }
@@ -1859,6 +1932,20 @@ impl OpenForgeApp {
         let label = Self::file_label(&path);
         match Project::load(&path) {
             Ok(project) => {
+                // A crash can leave unsaved work beside the file: recover it
+                // and keep the document marked unsaved, so the recovered work
+                // only stays once it is saved over the project. An autosave
+                // that cannot be read does not keep the project from opening;
+                // it is reported and left for the user to deal with.
+                let (project, recovered, autosave_note) = match Project::load_autosave(&path) {
+                    Ok(Some(autosave)) => (autosave, true, None),
+                    Ok(None) => (project, false, None),
+                    Err(error) => (
+                        project,
+                        false,
+                        Some(format!("its autosave could not be read: {error}")),
+                    ),
+                };
                 let summary = project.summary().describe();
                 self.scene = project.scene;
                 self.materials = Arc::new(project.materials);
@@ -1876,10 +1963,20 @@ impl OpenForgeApp {
                 self.key_selected = None;
                 self.key_drag = None;
                 self.current_file = Some(path.clone());
-                self.modified = false;
+                self.modified = recovered;
+                self.autosave_due = f64::INFINITY;
+                self.autosave_failed = false;
                 self.remember_recent(&path);
                 self.dirty = true;
-                self.status = format!("Opened project {label} ({summary}).");
+                self.status = match (recovered, autosave_note) {
+                    (true, _) => format!(
+                        "Recovered unsaved changes beside {label} ({summary}) — save to keep them."
+                    ),
+                    (false, Some(note)) => {
+                        format!("Opened project {label} ({summary}), but {note}.")
+                    }
+                    (false, None) => format!("Opened project {label} ({summary})."),
+                };
             }
             Err(error) => {
                 self.status = format!("Could not open project {label}: {error}.");
@@ -3858,6 +3955,15 @@ impl OpenForgeApp {
         // dragged window, a sleeping machine) must not jump the clip, so the
         // step is capped.
         self.advance_animation(ctx.input(|i| i.stable_dt as f64).min(0.25));
+        // Autosave rides the frame clock rather than the frame's delta: the
+        // clock keeps moving while the app is idle, so unsaved work is still
+        // written when nothing is being touched.
+        let now = ctx.input(|i| i.time);
+        self.tick_autosave(now);
+        if self.modified && self.current_file.is_some() && self.autosave_due.is_finite() {
+            let remaining = (self.autosave_due - now).max(0.5);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        }
         self.handle_menu(ctx);
         self.handle_shortcuts(ctx);
         self.handle_top_toolbar(ctx);
@@ -13296,6 +13402,130 @@ mod tests {
             },
         );
         input
+    }
+
+    #[test]
+    fn unsaved_edits_are_autosaved_beside_the_project_once_an_interval_passes() {
+        let project = temp_path("ofproj");
+        let autosave = openforge_project::autosave_path(&project);
+        let _ = std::fs::remove_file(&project);
+        let _ = std::fs::remove_file(&autosave);
+
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.save_project_to(project.clone());
+        app.create_primitive("Box");
+        let nodes = app.scene.node_count();
+
+        // The first look at unsaved work only starts the clock, so a quick
+        // save is never preceded by a stray autosave.
+        app.tick_autosave(100.0);
+        assert!(!autosave.exists(), "nothing is written before the interval");
+        app.tick_autosave(100.0 + AUTOSAVE_INTERVAL_SECS - 1.0);
+        assert!(!autosave.exists(), "the interval has not passed yet");
+
+        app.tick_autosave(100.0 + AUTOSAVE_INTERVAL_SECS);
+        assert!(autosave.exists(), "the interval writes the autosave");
+        let saved = Project::load_autosave(&project).unwrap().unwrap();
+        assert_eq!(saved.scene.node_count(), nodes);
+        assert!(
+            saved.scene.content_eq(&app.scene),
+            "the autosave is the document as it stands"
+        );
+
+        // Saving is the end of it: the file holds the work and the autosave
+        // goes away, so the next open does not resurrect anything.
+        app.save_project_to(project.clone());
+        assert!(!autosave.exists(), "saving takes the autosave with it");
+        assert!(app.autosave_due.is_infinite(), "and stops the clock");
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[test]
+    fn a_document_with_no_file_or_no_edits_is_never_autosaved() {
+        let project = temp_path("ofproj");
+        let autosave = openforge_project::autosave_path(&project);
+        let _ = std::fs::remove_file(&autosave);
+
+        // Never saved: there is no file to sit beside, so no autosave either.
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.create_primitive("Box");
+        app.tick_autosave(1000.0);
+        app.tick_autosave(2000.0);
+        assert!(!app.autosave_due.is_finite(), "nothing is scheduled");
+
+        // Saved and clean: a document with nothing unsaved has nothing to
+        // rescue.
+        app.save_project_to(project.clone());
+        app.tick_autosave(3000.0);
+        app.tick_autosave(4000.0);
+        assert!(!autosave.exists());
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[test]
+    fn opening_a_project_recovers_the_unsaved_work_beside_it() {
+        let project = temp_path("ofproj");
+        let autosave = openforge_project::autosave_path(&project);
+        let _ = std::fs::remove_file(&autosave);
+
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.save_project_to(project.clone());
+        let saved_nodes = app.scene.node_count();
+        // A later session crashed with one more box, unsaved.
+        app.create_primitive("Box");
+        let recovered_nodes = app.scene.node_count();
+        assert!(recovered_nodes > saved_nodes);
+        app.project_snapshot().save_autosave(&project).unwrap();
+
+        let mut reopened = OpenForgeApp::with_gpu(None);
+        reopened.open_project_from(project.clone());
+        assert!(reopened.modified, "recovered work is unsaved work");
+        assert_eq!(reopened.scene.node_count(), recovered_nodes);
+        assert!(
+            reopened.status.starts_with("Recovered"),
+            "{}",
+            reopened.status
+        );
+
+        // Saving puts the recovered work in the file and takes the autosave
+        // away with it.
+        reopened.save_project_to(project.clone());
+        assert!(!autosave.exists());
+        assert!(!reopened.modified);
+        let file = Project::load(&project).unwrap();
+        assert_eq!(file.scene.node_count(), recovered_nodes);
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[test]
+    fn a_broken_autosave_does_not_keep_the_project_from_opening() {
+        let project = temp_path("ofproj");
+        let autosave = openforge_project::autosave_path(&project);
+
+        let mut app = OpenForgeApp::with_gpu(None);
+        app.save_project_to(project.clone());
+        let saved_nodes = app.scene.node_count();
+        std::fs::write(&autosave, "{ not a project").unwrap();
+
+        let mut reopened = OpenForgeApp::with_gpu(None);
+        reopened.open_project_from(project.clone());
+        assert_eq!(
+            reopened.scene.node_count(),
+            saved_nodes,
+            "the project itself still opens"
+        );
+        assert!(!reopened.modified);
+        assert!(
+            reopened.status.contains("autosave could not be read"),
+            "{}",
+            reopened.status
+        );
+        assert!(
+            autosave.exists(),
+            "an unreadable autosave is left where it is"
+        );
+        let _ = std::fs::remove_file(&autosave);
+        let _ = std::fs::remove_file(&project);
     }
 
     #[test]

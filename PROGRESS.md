@@ -20,15 +20,15 @@ APPLICATION SURFACE
   GPU viewport (depth, shading, grid, gizmo, multi-view) ███████████████████░  95%
   Viewport editing UX (gizmos, axes modes, pivot, orthographic views, multi-view, wireframe, outlines, picking) ████████████████████ 100%
   UV editor UI                                         ████████████████░░░░  81%
-  Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, workspace memory) ███████████████░░░░░  79%
+  Panels & dialogs (outliner, properties, toolbars, Preferences, recents, find/replace, unsaved guard, autosave recovery, workspace memory) ████████████████░░░░  80%
   Import/export UX                                     ███████████████░░░░░  78%
   Plugin / service host                                ████████████░░░░░░░░  64%
   Game tooling (LOD, dummies/TXD, vehicles)            ████████░░░░░░░░░░░░  40%
 
   OVERALL (unweighted mean of 16 areas)                ████████████████░░░░  81%
 
-Measured from the repo: 13 crates · 862 test fns · 52,861 lines of Rust
-Exact mean of the curated area scores: 81.3% (sum 1302 over 16 areas)
+Measured from the repo: 13 crates · 870 test fns · 53,210 lines of Rust
+Exact mean of the curated area scores: 81.4% (sum 1303 over 16 areas)
 The per-area scores are curated estimates; only the counts above are measured.
 ```
 
